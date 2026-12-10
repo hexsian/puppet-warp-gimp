@@ -19,6 +19,15 @@
 #include <omp.h>
 #endif
 
+/* Filter-dialog watcher (needs GTK; build adds -DPW_HAVE_GTK). */
+#ifdef PW_HAVE_GTK
+# include <gtk/gtk.h>
+# include <glib/gstdio.h>
+# ifdef _WIN32
+#  include <windows.h>
+# endif
+#endif
+
 typedef struct { float x, y; } ArapVec2;
 
 #if defined(_WIN32)
@@ -223,6 +232,13 @@ pw_debug_on (void)
     }
 
   return on;
+}
+
+/* wall-clock ms (mod 1e6), comparable with the Python plug-in's [t=] stamps */
+static long
+pw_ts (void)
+{
+  return (long) ((g_get_real_time () / 1000) % 1000000);
 }
 
 static gboolean
@@ -2664,9 +2680,10 @@ puppet_warp_process (GeglOperation       *operation,
   nverts = (cols + 1) * (rows + 1);
   s = ldexp (1.0, -(level < 0 ? 0 : (level > 30 ? 30 : level)));
 
-  if (pw_debug_on ())
-    fprintf (stderr, "[puppet-warp] roi=%dx%d level=%d\n",
-             roi->width, roi->height, level);
+  /* per-tile lines are very noisy: only with PW_DEBUG_ROI=1 */
+  if (pw_debug_on () && getenv ("PW_DEBUG_ROI"))
+    fprintf (stderr, "[t=%ld] [puppet-warp] roi=%dx%d level=%d\n",
+             pw_ts (), roi->width, roi->height, level);
 
   g_rw_lock_reader_lock (&pw_solve_lock);
 
@@ -3240,6 +3257,216 @@ puppet_warp_get_type (void)
   return pw_type;
 }
 
+
+#ifdef PW_HAVE_GTK
+/* ------------------------------------------------------------------------
+ * Filter-dialog watcher (GIMP main process only; on by default, disable
+ * with PW_WATCH=0, PW_WATCH=2 = dry run).
+ *
+ * Event driven: no timer and no polling. An emission hook on GtkWidget::map
+ * fires only when some widget is mapped; the cheap checks (toplevel dialog,
+ * title) run only for those rare events. On a hit the dialog is made fully
+ * transparent immediately (no flash), then cancelled from a high-priority
+ * idle, and a trigger file is written. The persistent Python plug-in watches
+ * that file with inotify and re-opens the real Puppet Warp window.
+ * ---------------------------------------------------------------------- */
+static gulong  pw_watch_hook = 0;
+static guint   pw_watch_sig  = 0;
+static gint64  pw_watch_last = 0;
+static gboolean pw_watch_pending = FALSE;
+
+static gboolean
+pw_watch_is_target (GtkWidget *w)
+{
+  const gchar *t;
+  GtkWidget *tb;
+
+  if (!GTK_IS_DIALOG (w) || !gtk_widget_is_toplevel (w))
+    return FALSE;
+
+  t  = gtk_window_get_title (GTK_WINDOW (w));
+  tb = gtk_window_get_titlebar (GTK_WINDOW (w));
+  if ((!t || !*t) && tb && GTK_IS_HEADER_BAR (tb))
+    t = gtk_header_bar_get_title (GTK_HEADER_BAR (tb));
+
+  return t && strstr (t, "Puppet Warp") != NULL;
+}
+
+/* The dialog stays invisible (opacity 0) until the Python editor acks that
+ * it has drawn its first frame; only then is it cancelled. Cancelling makes
+ * GIMP re-render the whole layer, which blocks GIMP's main thread (and every
+ * PDB call the editor makes) for hundreds of ms, so it must not happen
+ * before the editor is up. Hard timeout so a missing watcher cannot leave a
+ * hidden dialog around. */
+#define PW_WATCH_ACK_TIMEOUT_US (4 * G_USEC_PER_SEC)
+
+typedef struct
+{
+  GtkWidget *w;
+  gint64     deadline;
+} PwWatchWait;
+
+static gchar *
+pw_watch_path (const char *name)
+{
+  return g_build_filename (g_get_tmp_dir (), name, NULL);
+}
+
+static gboolean
+pw_watch_close_poll (gpointer data)
+{
+  PwWatchWait *wt = data;
+  gchar *ack = pw_watch_path ("puppet-warp-ack");
+  gboolean acked = g_file_test (ack, G_FILE_TEST_EXISTS);
+
+  /* On Windows the unlink fails while the writer still has the file open:
+     keep polling until it can be removed (or the timeout hits). */
+  if (acked && g_unlink (ack) != 0 &&
+      g_get_monotonic_time () < wt->deadline)
+    {
+      g_free (ack);
+      return G_SOURCE_CONTINUE;
+    }
+
+  if (acked || g_get_monotonic_time () >= wt->deadline)
+    {
+      g_free (ack);
+
+      if (GTK_IS_DIALOG (wt->w))
+        gtk_dialog_response (GTK_DIALOG (wt->w), GTK_RESPONSE_CANCEL);
+      if (pw_debug_on ())
+        fprintf (stderr, "[t=%ld] [pw-watch] closed dialog (%s)\n", pw_ts (),
+                 acked ? "acked" : "timeout");
+
+      g_object_unref (wt->w);
+      g_free (wt);
+      pw_watch_pending = FALSE;
+      return G_SOURCE_REMOVE;
+    }
+
+  g_free (ack);
+  return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+pw_watch_close_idle (gpointer data)
+{
+  GtkWidget *w = GTK_WIDGET (data);
+
+  if (g_strcmp0 (getenv ("PW_WATCH"), "2") == 0)
+    {
+      gtk_widget_set_opacity (w, 1.0);
+      if (pw_debug_on ())
+        fprintf (stderr, "[pw-watch] dry run: would close dialog\n");
+      g_object_unref (w);
+      pw_watch_pending = FALSE;
+    }
+  else
+    {
+      PwWatchWait *wt = g_new0 (PwWatchWait, 1);
+      gchar *trig = pw_watch_path ("puppet-warp-trigger");
+      gchar *ack  = pw_watch_path ("puppet-warp-ack");
+
+      g_unlink (ack);                       /* drop any stale ack first */
+      g_file_set_contents (trig, "1", 1, NULL);
+      g_free (trig);
+      g_free (ack);
+
+      wt->w = w;                            /* keeps our ref */
+      wt->deadline = g_get_monotonic_time () + PW_WATCH_ACK_TIMEOUT_US;
+      g_timeout_add (5, pw_watch_close_poll, wt);
+    }
+
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+pw_watch_map_hook (GSignalInvocationHint *ihint, guint n_params,
+                   const GValue *params, gpointer data)
+{
+  GtkWidget *w;
+  gint64 now;
+
+  (void) ihint; (void) data;
+
+  if (n_params < 1 || !G_VALUE_HOLDS_OBJECT (&params[0]))
+    return TRUE;
+
+  w = g_value_get_object (&params[0]);
+  if (!w || !pw_watch_is_target (w))
+    return TRUE;
+
+  if (pw_watch_pending)
+    return TRUE;
+
+  now = g_get_monotonic_time ();
+  if (now - pw_watch_last < G_USEC_PER_SEC / 2)
+    return TRUE;
+  pw_watch_last = now;
+
+  if (pw_debug_on ())
+    fprintf (stderr, "[t=%ld] [pw-watch] dialog mapped\n", pw_ts ());
+
+  pw_watch_pending = TRUE;
+  gtk_widget_set_opacity (w, 0.0);
+  g_idle_add_full (G_PRIORITY_HIGH, pw_watch_close_idle, g_object_ref (w), NULL);
+  return TRUE;
+}
+
+static void
+pw_watch_start (void)
+{
+  const char *prg = g_get_prgname ();
+  const char *env = getenv ("PW_WATCH");
+
+  if (pw_watch_hook)
+    return;
+
+  if (env && g_strcmp0 (env, "0") == 0)
+    return;
+
+  /* GEGL can load this module more than once; only the first copy may own
+     the hook. Build with -Wl,-z,nodelete so that copy is never unmapped. */
+  if (getenv ("PW_WATCH_ACTIVE"))
+    return;
+
+  /* only inside GIMP itself, never in a plug-in process */
+  if (!prg || g_ascii_strncasecmp (prg, "gimp", 4) != 0)
+    return;
+
+  pw_watch_sig = g_signal_lookup ("map", GTK_TYPE_WIDGET);
+  if (!pw_watch_sig)
+    return;
+
+#ifdef _WIN32
+  /* Windows has no -Wl,-z,nodelete: pin this DLL so GEGL can never unload
+     the code the hook points into. */
+  {
+    HMODULE self_mod = NULL;
+    GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_PIN |
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                        (LPCSTR) &pw_watch_start, &self_mod);
+  }
+#endif
+
+  g_setenv ("PW_WATCH_ACTIVE", "1", TRUE);
+  pw_watch_hook = g_signal_add_emission_hook (pw_watch_sig, 0,
+                                              pw_watch_map_hook, NULL, NULL);
+  if (pw_debug_on ())
+    fprintf (stderr, "[pw-watch] started, event-driven (prgname=%s)\n", prg);
+}
+
+static void
+pw_watch_stop (void)
+{
+  if (pw_watch_hook)
+    {
+      g_signal_remove_emission_hook (pw_watch_sig, pw_watch_hook);
+      pw_watch_hook = 0;
+    }
+}
+#endif
+
 PW_EXPORT const GeglModuleInfo *
 gegl_module_query (GTypeModule *module)
 {
@@ -3254,6 +3481,9 @@ gegl_module_register (GTypeModule *module)
   pw_ensure_lock ();
   pw_module = module;
   g_type_module_set_name (module, "puppet-warp");
+#ifdef PW_HAVE_GTK
+  pw_watch_start ();
+#endif
   return puppet_warp_get_type () != 0;
 }
 
@@ -3261,6 +3491,10 @@ PW_EXPORT gboolean
 gegl_module_unregister (GTypeModule *module)
 {
   (void) module;
+
+#ifdef PW_HAVE_GTK
+  pw_watch_stop ();
+#endif
 
   pw_ensure_lock ();
   g_rw_lock_writer_lock (&pw_solve_lock);

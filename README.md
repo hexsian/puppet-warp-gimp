@@ -14,14 +14,16 @@ Equipped with an ultra-fast **C 1:1 Viewport Compositor**, hardware-accelerated 
   - **Organic**: Combines weighted rotation smoothing with nonlinear `tanh` scale saturation for natural, curved, tissue/cloth-like bends without mesh tearing
   - **Hybrid ARAP**: Adaptive solver that blends rigid ARAP on low-stress regions with similarity (ASAP) on high-stretch regions, preventing triangle pinching and collapse under extreme pulls
 - Click to add pins, drag to deform; Shift snaps a drag to an axis
-- Rotate and scale around any pin (orange ring: drag the dot to rotate, drag the body to scale; or Alt+wheel / Ctrl+wheel, including smooth trackpad scrolling)
-- Per-pin **taper** — how far a pin's influence reaches before it fades to the rest of the mesh (Shift+wheel, or the `T` field)
+- Rotate and scale around any pin (orange ring: drag the dot to rotate, drag the body to scale; or Alt+wheel for rotate and Ctrl+wheel over a pin for scale, including smooth trackpad scrolling)
+- Per-pin **taper** — how far a pin's influence reaches before it fades to the rest of the mesh (Ctrl+Alt+wheel, or the `T` field)
 - Per-pin **depth** — when two warped regions overlap, higher depth draws in front (`[` / `]`, or the `D` field). See [Pin depth](#pin-depth)
 - Custom pivot placement per pin (Ctrl+drag)
 - **Pin Edge** keeps the outer mesh border at its rest position
 - Adaptive stiffness mesh derived from the layer's alpha (compact `uint8` footprint): transparent areas stay soft, while artwork silhouettes stay firm
 
 ### Canvas & Preview
+- **Resizable editor**: `Maximize` / `Restore` button (and the window's own maximize button); the view auto-fits whenever the window is maximized or restored
+- **GIMP-style navigation**: wheel scrolls vertically, Shift+wheel scrolls horizontally, Ctrl+wheel zooms
 - **1:1 C Viewport Compositor**: Renders background, active warp, and foreground directly at screen viewport resolution using OpenMP + AVX2 with watertight edge rasterization (no semi-transparent diagonal seam artifacts)
 - **Mipmap Pyramid**: Automatically generates 1/2, 1/4, 1/8 downscaled textures for huge layers, eliminating zoom-out lag and pixel shimmering
 - **Preview Opacity**: Real-time 0–100% opacity slider to align artwork against underlying layers without affecting final export
@@ -43,6 +45,7 @@ Equipped with an ultra-fast **C 1:1 Viewport Compositor**, hardware-accelerated 
 - **`A⇄B⇄C` Compare & Cycle (`→` / `` ` ``)**: Non-destructively toggle or step sequentially through all saved variations (`Live → A → B → C → Live`) without losing unsaved work
 - **`Export A-C` to New Layers**: Optionally export all saved snapshots (`A`, `B`, `C`) as separate, non-destructive layers above the active layer when applying (`OK`), each with its own editable Puppet Warp filter and `Extend Image` bounds
 - **`Orig` Before/After (`\`)**: Instant visual comparison against the unwarped original layer
+- **Apply & merge** option: after `OK`, merge the new filter into the layer instead of keeping it as an editable filter
 - Full-state undo / redo inside the dialog (Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y)
 - Multi-select pins (Shift+click, Ctrl+A), nudge with arrow keys (Shift = 10 px)
 - Save / load setups (pins, deformation mode, depth, taper, guides, options) as JSON **presets**
@@ -68,12 +71,23 @@ Isolate the part you want to warp onto **its own layer** first — puppet warp d
 
 ### Re-editing an existing Puppet Warp filter
 
-In GIMP 3, clicking a filter inside the layer **`fx`** popover opens GIMP's built-in generic GEGL dialog (which displays the internal `State (read-only)` JSON parameter because GIMP 3 does not allow GEGL filters to launch custom plug-in UIs from the `fx` list).
+Clicking a filter in the layer **`fx`** popover normally opens GIMP's generic GEGL dialog, which only shows the internal `State (read-only)` JSON parameter (GIMP 3 cannot launch a plug-in UI from the `fx` list). The plug-in works around this with a small **filter-dialog watcher** (enabled by default, see [Filter-dialog watcher](#filter-dialog-watcher)):
 
-To **re-edit** your pins, deformation mode, depth, or padding interactively:
-1. Select the layer that has the Puppet Warp `fx` applied.
-2. Run **Filters ▸ Deform ▸ Puppet Warp (ARAP)…** again (or assign a keyboard shortcut to `plug-in-puppet-warp` under *Edit ▸ Keyboard Shortcuts*).
-3. The plug-in automatically reloads your previous pins, mode, and settings, and updates the active filter when you click **OK**.
+1. Click the Puppet Warp filter in the layer's `fx` list.
+2. The generic dialog is hidden immediately and closed once the Puppet Warp window is up; your previous pins, mode and settings are reloaded.
+
+Without the watcher re-edit the usual way: select the layer, run **Filters ▸ Deform ▸ Puppet Warp (ARAP)…** again (or assign a keyboard shortcut to `plug-in-puppet-warp` under *Edit ▸ Keyboard Shortcuts*). The plug-in reloads the pins and updates the active filter when you click **OK**.
+
+### Filter-dialog watcher
+
+How it works: the GEGL module (inside GIMP) listens for the generic filter dialog of this operation to appear (a GTK `map` hook, no polling), hides it and writes a trigger file. A small persistent Python process started with GIMP (`plug-in-puppet-warp-watcher`) is notified through inotify, finds the layer that carries the filter and opens the Puppet Warp window. Once that window has drawn its first frame, the hidden dialog is cancelled.
+
+Requirements and limits:
+- The GEGL module must be built **with** `-DPW_HAVE_GTK` and `gtk+-3.0` (on Linux also `-Wl,-z,nodelete`; on Windows the DLL pins itself in memory), see [Build from source](#build-from-source). Without them everything else works, but `fx` keeps opening the generic dialog.
+- Only top-level GTK dialogs are detected (the generic dialog in GIMP 3.2 is one). Developed and tested on GIMP 3.2 on Linux (Wayland); the Windows build is implemented but less tested.
+- The watcher process stays resident while GIMP runs; it has no timers and does no work while idle. The native op and GTK are pre-loaded about 3 seconds after start so that the first `fx` click is not slower than the rest (`PW_WATCH_PREWARM=0` skips this and saves that memory until first use).
+- The editor opened by the watcher has no transient parent, so it may not stay on top of the main window on every window manager.
+- Re-opening from `fx` is slower than from the menu on very large layers (roughly 2 s vs 0.5 s on a ~10000×3500 px layer) because GIMP renders its own preview of the filter while the editor starts.
 
 ## Install
 
@@ -91,6 +105,8 @@ chmod +x ~/.config/GIMP/3.2/plug-ins/puppet-warp/puppet-warp.py
 ```
 Start GIMP, run the filter once, then restart GIMP so GEGL registers `custom:puppet-warp` from `~/.local/share/gegl-0.4/plug-ins/`.
 
+To use the [Filter-dialog watcher](#filter-dialog-watcher) build the module yourself with the GTK flags below and copy it to `~/.local/share/gegl-0.4/plug-ins/puppet-warp.so` (the plug-in also builds the module itself when the C sources sit next to the Python files, and then includes the watcher if the GTK 3 development files are found).
+
 ## Build from source
 
 Sources: `puppet-warp.c` (GEGL op + viewport compositor + mipmap pyramid) and `arap_grid.c` (banded Cholesky ARAP / Hybrid solver).
@@ -103,6 +119,15 @@ gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -fopen
 ```
 *(Add `-std=gnu17` if compiling on modern GCC targeting older glibc distributions).*
 
+**Linux, with the filter-dialog watcher** (needs the GTK 3 development files):
+```sh
+gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -fopenmp \
+    -DPW_HAVE_GTK -Wl,-z,nodelete \
+    puppet-warp.c arap_grid.c -o puppet-warp.so -lm \
+    $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
+```
+`-Wl,-z,nodelete` is required: GEGL may unload and reload the module, and the watcher's hook must stay mapped.
+
 **Windows** (MSYS2 UCRT64 shell):
 ```sh
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf \
@@ -111,6 +136,15 @@ gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -static-libg
     puppet-warp.c arap_grid.c -o puppet-warp.dll -lm \
     $(pkg-config --cflags --libs gegl-0.4 glib-2.0)
 ```
+
+**Windows, with the filter-dialog watcher** (also install `mingw-w64-ucrt-x86_64-gtk3`):
+```sh
+gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -static-libgcc \
+    -DPW_HAVE_GTK \
+    puppet-warp.c arap_grid.c -o puppet-warp.dll -lm \
+    $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
+```
+No `-Wl,-z,nodelete` is needed on Windows: the DLL pins itself when the watcher starts.
 
 ## Controls
 
@@ -124,17 +158,19 @@ gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -static-libg
 | **Delete pin** | Right-click, Alt+click, or Delete |
 | **Reset pin to rest** | Double-click the pin |
 | **Rotate** | Drag dot on orange ring, or Alt+wheel / smooth scroll (Shift = 15° steps) |
-| **Scale** | Drag orange ring body, or Ctrl+wheel / smooth scroll (Shift = 10% steps) |
+| **Scale** | Drag orange ring body, or Ctrl+wheel / smooth scroll while pointing at a pin (Shift = 10% steps) |
 | **Clear rotate / scale** | Double-click the orange ring |
 | **Move pin pivot** | Ctrl+drag on canvas |
-| **Taper (influence reach)** | Shift+wheel / smooth scroll over pin, or `T` spinbox |
+| **Taper (influence reach)** | Ctrl+Alt+wheel / smooth scroll over pin, or `T` spinbox |
 | **Depth (overlap order)** | `[` = send back, `]` = bring front, or `D` spinbox |
 | **Deformation mode** | `Mode` dropdown (`Normal`, `Rigid`, `Distort`, `Organic`, `Hybrid ARAP`) |
 | **Cycle snapshots (`A → B → C → Live`)** | `` ` `` (backtick/grave), `→` button, or Right-click `A⇄B⇄C` |
 | **Before / After toggle** | `\` (backslash) or `Orig` button |
 | **Guides toggle** | Ctrl+; or `Guides` button |
 | **Add / Move Guide** | Drag top / left edge tabs; right-click tab to remove |
-| **Zoom / Pan** | Scroll wheel / Middle-drag |
+| **Zoom** | Ctrl+wheel (over empty canvas) |
+| **Pan** | Wheel = vertical, Shift+wheel = horizontal, or Middle-drag |
+| **Maximize / Restore** | `Maximize` button or the window's maximize button (view auto-fits) |
 | **Fit view** | `Fit` button |
 | **Reset deformation** | `Reset` button (preserves pins) |
 | **Remove all pins** | `Clear` button |
@@ -162,7 +198,10 @@ When warped areas overlap, depth decides which region renders in front:
 
 ## Troubleshooting & Environment Variables
 
-- `PW_DEBUG=1`: Prints solver iteration counters, deformation mode, viewport compositor timings (`[pw-c-vp]`), and GEGL chunk processing metrics.
+- `PW_DEBUG=1`: Prints solver iteration counters, deformation mode, viewport compositor timings (`[pw-c-vp]`) and timestamped (`[t=ms]`) milestones of the watcher and editor start-up.
+- `PW_DEBUG_ROI=1`: With `PW_DEBUG`, also prints one line per GEGL tile (very noisy).
+- `PW_WATCH=0`: Disables the filter-dialog watcher (`PW_WATCH=2`: dry run, only logs what it would close).
+- `PW_WATCH_PREWARM=0`: Do not pre-load the native op and GTK in the watcher process at start-up.
 - `PW_APPLY_BICUBIC=1`: Forces high-quality Catmull-Rom Bicubic filtering on final layer apply (default applies fast Bilinear).
 - `PW_NO_C_PREVIEW=1`: Forces fallback to the slower Python/Cairo preview renderer.
 - `PW_NO_BG=1`: Disables all background layer compositing.

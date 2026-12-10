@@ -323,6 +323,8 @@ def _build_so():
 
         if not _IS_WIN:
             flags.append("-fPIC")
+            # the filter-dialog watcher hook must stay mapped (never dlclosed)
+            flags.append("-Wl,-z,nodelete")
 
         if omp_ok:
             flags.append("-fopenmp")
@@ -334,15 +336,33 @@ def _build_so():
             "-lm",
         ]
 
-        cmd = flags + pc.stdout.split()
+        # Optional GTK (experimental filter-dialog watcher). Falls back to a
+        # plain build when gtk+-3.0 development files are not available.
+        gtk_args = []
+        try:
+            gp = subprocess.run(
+                ["pkg-config", "--cflags", "--libs", "gtk+-3.0"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if gp.returncode == 0:
+                gtk_args = ["-DPW_HAVE_GTK"] + gp.stdout.split()
+        except Exception:
+            gtk_args = []
 
-        r = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            cwd=PLUGIN_DIR,
-        )
+        r = None
+        for extra in ([gtk_args, []] if gtk_args else [[]]):
+            cmd = flags + pc.stdout.split() + extra
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=PLUGIN_DIR,
+            )
+            if r.returncode == 0:
+                break
 
         if r.returncode == 0 and os.path.exists(tmp_so):
             try:

@@ -23,7 +23,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gegl", "0.4")
 
-from gi.repository import Gimp, GimpUi, Gtk, Gdk, Gegl, GLib
+from gi.repository import Gimp, GimpUi, Gtk, Gdk, Gegl, GLib, Gio
 
 try:
     import cairo
@@ -136,6 +136,14 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
 
         ww, wh = _hug_default_size(cw, ch)
         self.set_default_size(ww, wh)
+        # Real window maximize button (title bar) + auto-fit on maximize/restore
+        self.set_resizable(True)
+        try:
+            self.set_type_hint(Gdk.WindowTypeHint.NORMAL)
+        except Exception:
+            pass
+        self._was_maximized = False
+        self.connect("window-state-event", self._on_window_state)
 
         self.pad_left = 0
         self.pad_top = 0
@@ -159,7 +167,30 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
         self.puppet_w = float(cw)
         self.puppet_h = float(ch)
 
-        rect = Gegl.Rectangle.new(0, 0, cw, ch)
+        # Reopening an extended filter: the editor only needs the original
+        # (un-padded) rect, so fetch just that instead of the whole padded
+        # layer and re-reading it later in _heal_reopen_pad().
+        _hit, prev = _params_cache_take(drawable)
+        if not _hit:
+            prev = load_existing_params(drawable)
+        fx, fy, fw, fh = 0, 0, cw, ch
+        self._prefetch_rect = None
+        try:
+            if prev:
+                _ow = int(prev.get("orig_width", 0) or 0)
+                _oh = int(prev.get("orig_height", 0) or 0)
+                _pl = max(0, int(prev.get("pad_left", 0) or 0))
+                _pt = max(0, int(prev.get("pad_top", 0) or 0))
+                if (_ow > 0 and _oh > 0 and _ow <= cw and _oh <= ch
+                        and _pl + _ow <= cw and _pt + _oh <= ch
+                        and (_ow, _oh, _pl, _pt) != (cw, ch, 0, 0)):
+                    fx, fy, fw, fh = _pl, _pt, _ow, _oh
+                    self._prefetch_rect = (fx, fy, fw, fh)
+        except Exception:
+            fx, fy, fw, fh = 0, 0, cw, ch
+            self._prefetch_rect = None
+
+        rect = Gegl.Rectangle.new(fx, fy, fw, fh)
         raw = bytes(
             drawable.get_buffer().get(
                 rect,
@@ -169,7 +200,7 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
             )
         )
 
-        self.src_surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
+        self.src_surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, fw, fh)
         self.src_surface.get_data()[:] = raw
         self.src_surface.mark_dirty()
 
@@ -178,7 +209,7 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
             alpha_byte = 3 if sys.byteorder == "little" else 0
             self._alpha = (
                 np.frombuffer(raw, dtype=np.uint8)
-                .reshape(ch, cw, 4)[:, :, alpha_byte]
+                .reshape(fh, fw, 4)[:, :, alpha_byte]
                 .copy()
             )
         del raw
@@ -312,7 +343,6 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
 
         self.restored_pins = 0
 
-        prev = load_existing_params(drawable)
         if prev:
             try:
                 self.cols = max(2, min(64, int(prev.get("cols", self.cols))))
@@ -423,6 +453,33 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
                 setattr(self, _attr, _val)
 
         self._heal_reopen_pad(prev)
+        if self._prefetch_rect is not None or (
+            self.src_surface.get_width() != self.canvas_w
+            or self.src_surface.get_height() != self.canvas_h
+        ):
+            # heal did not consume the prefetched sub-rect: reload the whole
+            # canvas so the surface always matches the canvas size
+            self._prefetch_rect = None
+            _raw = bytes(
+                drawable.get_buffer().get(
+                    Gegl.Rectangle.new(0, 0, self.canvas_w, self.canvas_h),
+                    1.0, "cairo-ARGB32", Gegl.AbyssPolicy.NONE,
+                )
+            )
+            self.src_surface = cairo.ImageSurface(
+                cairo.FORMAT_ARGB32, self.canvas_w, self.canvas_h
+            )
+            self.src_surface.get_data()[:] = _raw
+            self.src_surface.mark_dirty()
+            self._alpha = None
+            if HAS_NUMPY:
+                _ab = 3 if sys.byteorder == "little" else 0
+                self._alpha = (
+                    np.frombuffer(_raw, dtype=np.uint8)
+                    .reshape(self.canvas_h, self.canvas_w, 4)[:, :, _ab]
+                    .copy()
+                )
+            del _raw
         self._refresh_bg_preview()
         self._init_extras(prev)
         self._build_ui()
@@ -726,6 +783,11 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
         fit.connect("clicked", lambda b: self.fit_to_view())
         row1.pack_start(fit, False, False, 0)
 
+        self.max_btn = Gtk.Button(label="Maximize")
+        self.max_btn.set_tooltip_text("Maximize / restore this window (view auto-fits).")
+        self.max_btn.connect("clicked", lambda b: self._toggle_maximize())
+        row1.pack_start(self.max_btn, False, False, 0)
+
         reset = Gtk.Button(label="Reset")
         reset.set_tooltip_text("Reset deformation but keep pins.")
         reset.connect("clicked", lambda b: self._reset_warp())
@@ -846,6 +908,19 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
             )
         self._extend_id = self.extend_check.connect("toggled", self._on_extend_toggled)
         options_box.pack_start(self.extend_check, False, False, 0)
+
+        self.merge_on = False
+        self.merge_check = Gtk.CheckButton(label="Apply & merge")
+        self.merge_check.set_active(False)
+        self.merge_check.set_tooltip_text(
+            "On OK, bake the warp into the layer instead of leaving an editable "
+            "filter. No GEGL entry remains on the layer, but the pins cannot be "
+            "re-edited afterwards (use Undo)."
+        )
+        self.merge_check.connect(
+            "toggled", lambda b: setattr(self, "merge_on", bool(b.get_active()))
+        )
+        options_box.pack_start(self.merge_check, False, False, 0)
 
         options_box.pack_start(
             Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL),
@@ -971,7 +1046,7 @@ class PuppetWarpDialog(Gtk.Dialog, PuppetWarpExtrasMixin):
         ca.pack_start(fr, True, True, 0)
 
         self.status_label = Gtk.Label(label="""Click add · drag move · Shift axis · right/Alt delete · double-click reset · \\ Before/After · Ctrl+; Guides.
-Ring: dot rotate, body scale · Ctrl pivot · wheel: Alt rot, Ctrl scale, Shift taper.
+Ring: dot rotate, body scale · Ctrl pivot · wheel: Ctrl zoom (over pin in rotate mode: scale), Shift pan ←→, Alt rot, Ctrl+Alt taper.
 Shift click multi · Ctrl+A all · Del remove · arrows nudge · Alt+Esc clear · Enter apply · Esc cancel.
 Options > Extend image grows the layer (and its mask) when needed · Pin depth: [ back / ] front.""")
 
@@ -2540,34 +2615,38 @@ Options > Extend image grows the layer (and its mask) when needed · Pin depth: 
         self.puppet_radius = max(400.0, math.hypot(ow, oh))
         self.extend_on = bool(ext_flag or pl or pt or pr or pb)
 
-        rect = Gegl.Rectangle.new(pl, pt, ow, oh)
-        raw = bytes(
-            self.drawable.get_buffer().get(
-                rect, 1.0, "cairo-ARGB32", Gegl.AbyssPolicy.NONE,
-            )
-        )
-        old_src = getattr(self, "src_surface", None)
-        if old_src is not None:
-            try:
-                old_src.finish()
-            except Exception:
-                pass
-        self.src_surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, ow, oh)
-        self.src_surface.get_data()[:] = raw
-        self.src_surface.mark_dirty()
-
-        self._alpha = None
-        if HAS_NUMPY:
-            try:
-                alpha_byte = 3 if sys.byteorder == "little" else 0
-                self._alpha = (
-                    np.frombuffer(raw, dtype=np.uint8)
-                    .reshape(oh, ow, 4)[:, :, alpha_byte]
-                    .copy()
+        if getattr(self, "_prefetch_rect", None) == (pl, pt, ow, oh):
+            # __init__ already fetched exactly this rect (surface + alpha)
+            self._prefetch_rect = None
+        else:
+            rect = Gegl.Rectangle.new(pl, pt, ow, oh)
+            raw = bytes(
+                self.drawable.get_buffer().get(
+                    rect, 1.0, "cairo-ARGB32", Gegl.AbyssPolicy.NONE,
                 )
-            except Exception:
-                self._alpha = None
-        del raw
+            )
+            old_src = getattr(self, "src_surface", None)
+            if old_src is not None:
+                try:
+                    old_src.finish()
+                except Exception:
+                    pass
+            self.src_surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, ow, oh)
+            self.src_surface.get_data()[:] = raw
+            self.src_surface.mark_dirty()
+
+            self._alpha = None
+            if HAS_NUMPY:
+                try:
+                    alpha_byte = 3 if sys.byteorder == "little" else 0
+                    self._alpha = (
+                        np.frombuffer(raw, dtype=np.uint8)
+                        .reshape(oh, ow, 4)[:, :, alpha_byte]
+                        .copy()
+                    )
+                except Exception:
+                    self._alpha = None
+            del raw
 
         self._cw_list_cache = {}
         self._cw_payload_cache = {}
@@ -3533,10 +3612,43 @@ Options > Extend image grows the layer (and its mask) when needed · Pin depth: 
         shift = bool(st & Gdk.ModifierType.SHIFT_MASK)
 
         delta = self._scroll_delta(e)
+
+        # smooth (touchpad / some compositors) horizontal component
+        hdelta = 0.0
+        if e.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, sdx, _sdy = e.get_scroll_deltas()
+            if ok:
+                hdelta = -float(sdx)
+        elif e.direction == Gdk.ScrollDirection.LEFT:
+            hdelta = 1.0
+        elif e.direction == Gdk.ScrollDirection.RIGHT:
+            hdelta = -1.0
+
+        PAN_STEP = 60.0
+
+        # Shift + wheel: horizontal pan (like the GIMP main window)
+        if shift and not ctrl and not alt:
+            d = delta if delta != 0.0 else hdelta
+            if d == 0.0:
+                return True
+            self.pan_x += PAN_STEP * d
+            self.drawing_area.queue_draw()
+            return True
+
+        # plain wheel: vertical pan (+ horizontal on touchpads)
+        if not ctrl and not alt:
+            if delta == 0.0 and hdelta == 0.0:
+                return True
+            self.pan_y += PAN_STEP * delta
+            self.pan_x += PAN_STEP * hdelta
+            self.drawing_area.queue_draw()
+            return True
+
         if delta == 0.0:
             return True
 
-        if shift and not ctrl and not alt:
+        # Ctrl + Alt + wheel: pin taper (was Shift + wheel)
+        if ctrl and alt and not shift:
             h = self._find_pin_at(e.x, e.y)
             if h is None:
                 h = self.active_pin_index
@@ -3552,10 +3664,9 @@ Options > Extend image grows the layer (and its mask) when needed · Pin depth: 
                 self.drawing_area.queue_draw()
                 return True
 
-        if self.rotate_on and ctrl:
+        # Ctrl + wheel: scale the pin under the cursor (rotate mode), else zoom
+        if self.rotate_on and ctrl and not alt:
             h = self._find_pin_at(e.x, e.y)
-            if h is None:
-                h = self.active_pin_index
 
             if h is not None and 0 <= h < len(self.pins):
                 step = (0.10 if shift else 0.02) * delta
@@ -3600,6 +3711,9 @@ Options > Extend image grows the layer (and its mask) when needed · Pin depth: 
                 self._schedule_update()
                 self.drawing_area.queue_draw()
                 return True
+
+        if not ctrl:
+            return True
 
         s = 1.15 ** delta
         nz = max(0.05, min(10.0, self.zoom * s))
@@ -3650,6 +3764,42 @@ Options > Extend image grows the layer (and its mask) when needed · Pin depth: 
         self._update_pin_count()
         self._sync_pin_panel()
         self.drawing_area.queue_draw()
+
+    def _toggle_maximize(self):
+        if self._was_maximized:
+            self.unmaximize()
+        else:
+            self.maximize()
+
+    def _on_window_state(self, w, e):
+        if not (e.changed_mask & Gdk.WindowState.MAXIMIZED):
+            return False
+
+        mx = bool(e.new_window_state & Gdk.WindowState.MAXIMIZED)
+        if mx == self._was_maximized:
+            return False
+        self._was_maximized = mx
+
+        try:
+            self.max_btn.set_label("Restore" if mx else "Maximize")
+        except Exception:
+            pass
+
+        # wait for the drawing area to get its new size, then fit
+        def _fit():
+            self._fit_timer = None
+            if not getattr(self, "_dead", False):
+                self.fit_to_view()
+            return False
+
+        old = getattr(self, "_fit_timer", None)
+        if old:
+            try:
+                GLib.source_remove(old)
+            except Exception:
+                pass
+        self._fit_timer = GLib.timeout_add(120, _fit)
+        return False
 
     def fit_to_view(self):
         a = self.drawing_area.get_allocation()
@@ -3766,6 +3916,10 @@ Options > Extend image grows the layer (and its mask) when needed · Pin depth: 
         return 0 if w <= 0.02 else 1 + min(3, int(w * 4))
 
     def _on_draw(self, w, cr):
+        if not getattr(self, "_first_draw_logged", False):
+            self._first_draw_logged = True
+            _pwlog("dialog: first draw")
+            _watch_ack()
         alloc = self.drawing_area.get_allocation()
         dw = max(1, alloc.width)
         dh = max(1, alloc.height)
@@ -4544,14 +4698,265 @@ Options > Extend image grows the layer (and its mask) when needed · Pin depth: 
             return False
 
 
+def _pwlog(msg):
+    """Timestamped debug line (PW_DEBUG); stamps match the C side's [t=]."""
+    if os.environ.get("PW_DEBUG"):
+        print(f"[t={int(time.time() * 1000) % 1000000}] [pw-py] {msg}", flush=True)
+
+
+# The watcher already asked GIMP for the target layer's filter params; the
+# editor reuses them (valid for a few seconds, same drawable) instead of a
+# second PDB round trip through a busy GIMP.
+_PARAMS_CACHE = {"id": None, "prev": None, "t": 0.0}
+
+
+def _params_cache_put(drawable, prev):
+    try:
+        _PARAMS_CACHE["id"] = drawable.get_id()
+        _PARAMS_CACHE["prev"] = prev
+        _PARAMS_CACHE["t"] = time.monotonic()
+    except Exception:
+        _PARAMS_CACHE["id"] = None
+
+
+def _params_cache_take(drawable):
+    """Return (True, params) if a fresh entry exists for this drawable."""
+    try:
+        ok = (
+            _PARAMS_CACHE["id"] is not None
+            and _PARAMS_CACHE["id"] == drawable.get_id()
+            and time.monotonic() - _PARAMS_CACHE["t"] < 5.0
+        )
+        prev = _PARAMS_CACHE["prev"]
+    except Exception:
+        ok, prev = False, None
+    _PARAMS_CACHE["id"] = None
+    _PARAMS_CACHE["prev"] = None
+    return (True, prev) if ok else (False, None)
+
+
+WATCH_ACK = os.path.join(GLib.get_tmp_dir(), "puppet-warp-ack")
+_WATCH_PENDING = [False]
+
+
+def _watch_ack():
+    """Tell the C side the editor is up so it can cancel the hidden GEGL
+    dialog (which triggers GIMP's expensive re-render) now, not before."""
+    if not _WATCH_PENDING[0]:
+        return
+    _WATCH_PENDING[0] = False
+    try:
+        with open(WATCH_ACK, "w") as fh:
+            fh.write("1")
+    except Exception:
+        pass
+    _pwlog("watcher: ack")
+
+
+WATCH_PROC = "plug-in-puppet-warp-watcher"
+WATCH_TRIGGER = os.path.join(GLib.get_tmp_dir(), "puppet-warp-trigger")
+
+
+def _watch_enabled():
+    """On by default; PW_WATCH=0 disables it."""
+    return os.environ.get("PW_WATCH", "1") != "0"
+
+
+def _walk_layers(layers):
+    for l in layers:
+        yield l
+        try:
+            if l.is_group():
+                yield from _walk_layers(l.get_children())
+        except Exception:
+            pass
+
+
+def _find_watch_target():
+    """Pick (image, drawable): a selected layer that already has the filter,
+    else any layer with it, else the first image's selected layer."""
+    try:
+        images = list(Gimp.get_images() or [])
+    except Exception:
+        images = []
+
+    fallback = None
+    any_with_filter = None
+
+    for img in images:
+        try:
+            sel = list(img.get_selected_drawables() or [])
+        except Exception:
+            sel = []
+
+        for d in sel:
+            _pp = load_existing_params(d)
+            if _pp is not None:
+                _params_cache_put(d, _pp)
+                return img, d
+
+        if fallback is None and len(sel) == 1 and isinstance(sel[0], Gimp.Layer):
+            fallback = (img, sel[0])
+
+        if any_with_filter is None:
+            try:
+                for l in _walk_layers(list(img.get_layers() or [])):
+                    _pp = load_existing_params(l)
+                    if _pp is not None:
+                        _params_cache_put(l, _pp)
+                        any_with_filter = (img, l)
+                        break
+            except Exception:
+                pass
+
+    return any_with_filter or fallback
+
+
 class PuppetWarpPlugin(Gimp.PlugIn):
     def do_set_i18n(self, procname):
         return True, None, None
 
     def do_query_procedures(self):
-        return [PLUG_IN_PROC]
+        procs = [PLUG_IN_PROC]
+        if _watch_enabled():
+            procs.append(WATCH_PROC)
+        return procs
+
+    def do_init_procedures(self):
+        return [WATCH_PROC] if _watch_enabled() else []
+
+    # Experimental: background procedure that re-opens the Python window when
+    # the GEGL op's own options dialog was cancelled (see puppet-warp.c).
+    def watch_run(self, procedure, config, data):
+        try:
+            procedure.persistent_ready()
+            self.persistent_enable()
+        except Exception as e:
+            print(f"[puppet-warp] watcher init failed: {e}")
+            return procedure.new_return_values(Gimp.PDBStatusType.CANCEL, None)
+
+        state = {"busy": False, "retries": 0}
+
+        def fire():
+            if state["busy"]:
+                return
+            if os.environ.get("PW_DEBUG"):
+                _pwlog("watcher: trigger event")
+            try:
+                os.unlink(WATCH_TRIGGER)
+            except FileNotFoundError:
+                return
+            except Exception:
+                # Windows: the C side may still hold the file open for a
+                # moment. Retry shortly instead of losing the trigger.
+                if state["retries"] < 40:
+                    state["retries"] += 1
+                    GLib.timeout_add(
+                        25, lambda: (fire(), False)[1]
+                    )
+                return
+            state["retries"] = 0
+
+            _WATCH_PENDING[0] = True
+            target = _find_watch_target()
+            _pwlog("watcher: target found" if target else "watcher: no target")
+            if target is None:
+                _watch_ack()
+                return
+
+            img, drw = target
+            state["busy"] = True
+            try:
+                # Run the editor in this (persistent) process. Gimp.ObjectArray
+                # is not exposed to Python, so calling the PDB procedure with a
+                # drawables array is not possible from here.
+                self._watch_mode = True
+                self.run(
+                    procedure, Gimp.RunMode.INTERACTIVE, img, [drw], None, None
+                )
+            except Exception:
+                traceback.print_exc()
+            finally:
+                self._watch_mode = False
+                state["busy"] = False
+                _watch_ack()  # no-op if already sent on first draw
+                target = img = drw = None
+                # persistent process: give memory back after each session
+                try:
+                    import gc
+                    gc.collect()
+                    if sys.platform.startswith("linux"):
+                        ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
+
+        def on_event(_mon, gfile, other, event):
+            # g_file_set_contents() writes a temp file then renames it, so the
+            # trigger can arrive as CREATED, MOVED_IN or RENAMED (target is
+            # `other`). Accept any event that involves the trigger name.
+            names = {
+                f.get_basename() for f in (gfile, other) if f is not None
+            }
+            if "puppet-warp-trigger" not in names:
+                return
+            if event in (Gio.FileMonitorEvent.CREATED,
+                         Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+                         Gio.FileMonitorEvent.CHANGED,
+                         Gio.FileMonitorEvent.RENAMED,
+                         Gio.FileMonitorEvent.MOVED_IN):
+                GLib.idle_add(lambda: (fire(), False)[1], priority=GLib.PRIORITY_HIGH)
+
+        # Pre-load the native op and GTK once, shortly after startup, so the
+        # first editor open does not pay for it (~300 ms). PW_WATCH_PREWARM=0
+        # skips this (saves the GTK memory until first use).
+        def _prewarm():
+            try:
+                ensure_op()
+                GimpUi.init(PLUG_IN_BINARY)
+                _pwlog("watcher: prewarmed")
+            except Exception:
+                traceback.print_exc()
+            return False
+
+        if os.environ.get("PW_WATCH_PREWARM", "1") != "0":
+            GLib.timeout_add_seconds(3, _prewarm)
+
+        # Event driven (inotify): zero wakeups while idle. Falls back to a
+        # slow 500 ms poll only if the monitor cannot be created.
+        try:
+            monitor = Gio.File.new_for_path(
+                os.path.dirname(WATCH_TRIGGER)
+            ).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+            monitor.connect("changed", on_event)
+            self._watch_monitor = monitor  # keep alive
+            try:
+                os.unlink(WATCH_TRIGGER)  # drop stale trigger from a crashed run
+            except OSError:
+                pass
+        except Exception as e:
+            print(f"[puppet-warp] file monitor unavailable ({e}); polling")
+            GLib.timeout_add(
+                500,
+                lambda: (os.path.exists(WATCH_TRIGGER) and fire(), True)[1],
+            )
+
+        GLib.MainLoop().run()
+        return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, None)
 
     def do_create_procedure(self, name):
+        if name == WATCH_PROC:
+            proc = Gimp.Procedure.new(
+                self, name, Gimp.PDBProcType.PERSISTENT, self.watch_run, None
+            )
+            proc.set_documentation(
+                "Puppet Warp background watcher (experimental)",
+                "Re-opens the Puppet Warp window when the GEGL options dialog "
+                "of the Puppet Warp filter is opened.",
+                name,
+            )
+            proc.set_attribution("Hexsian", "Hexsian", "2026")
+            return proc
+
         proc = Gimp.ImageProcedure.new(
             self,
             name,
@@ -4613,15 +5018,23 @@ class PuppetWarpPlugin(Gimp.PlugIn):
 
         try:
             try:
+                _pwlog("dialog: constructing")
                 dlg = PuppetWarpDialog(image, drawables[0])
+                _pwlog("dialog: constructed")
             except Exception as e:
                 traceback.print_exc()
                 Gimp.message("Puppet Warp: " + str(e))
                 return procedure.new_return_values(Gimp.PDBStatusType.CANCEL, None)
 
-            GimpUi.window_set_transient(dlg)
+            # In watcher mode the process was started at GIMP startup, so the
+            # "parent window" handle is stale; on Wayland setting it is a fatal
+            # protocol error (Error 22) that kills the plug-in.
+            if not getattr(self, "_watch_mode", False):
+                GimpUi.window_set_transient(dlg)
 
+            _pwlog("dialog: run()")
             resp = dlg.run()
+            _pwlog("dialog: closed")
 
             if resp == Gtk.ResponseType.OK:
                 dlg._exit_compare_modes(keep_shown=False)
@@ -4639,6 +5052,7 @@ class PuppetWarpPlugin(Gimp.PlugIn):
             pin_count = len(dlg.pins)
             plan = dlg.get_resize_plan()
             drawable = drawables[0]
+            merge_on = bool(getattr(dlg, "merge_on", False))
 
             export_items = []
             if resp == Gtk.ResponseType.OK and getattr(dlg, "export_snaps_on", False):
@@ -4703,7 +5117,17 @@ class PuppetWarpPlugin(Gimp.PlugIn):
                         Gimp.message("Puppet Warp: could not resize the layer for Extend Image.")
                         return procedure.new_return_values(Gimp.PDBStatusType.CANCEL, None)
 
-                apply_filter_to_drawable(drawable, params_json)
+                filt = apply_filter_to_drawable(drawable, params_json)
+
+                if merge_on and filt is not None:
+                    try:
+                        drawable.merge_filter(filt)
+                    except Exception as e:
+                        print(f"[puppet-warp] merge_filter failed: {e}")
+                        Gimp.message(
+                            "Puppet Warp: could not merge the filter; it was left "
+                            "as an editable filter instead."
+                        )
             finally:
                 if undo_started and image is not None:
                     try:
