@@ -76,15 +76,23 @@ Clicking a filter in the layer **`fx`** popover normally opens GIMP's generic GE
 1. Click the Puppet Warp filter in the layer's `fx` list.
 2. The generic dialog is hidden immediately and closed once the Puppet Warp window is up; your previous pins, mode and settings are reloaded.
 
+This works with several images and layers open: the editor opens for the image of the tab you clicked in and for the layer whose `fx` entry you clicked, even if that layer is not the selected one (see [Filter-dialog watcher](#filter-dialog-watcher)).
+
 Without the watcher re-edit the usual way: select the layer, run **Filters ▸ Deform ▸ Puppet Warp (ARAP)…** again (or assign a keyboard shortcut to `plug-in-puppet-warp` under *Edit ▸ Keyboard Shortcuts*). The plug-in reloads the pins and updates the active filter when you click **OK**.
 
 ### Filter-dialog watcher
 
-How it works: the GEGL module (inside GIMP) listens for the generic filter dialog of this operation to appear (a GTK `map` hook, no polling), hides it and writes a trigger file. A small persistent Python process started with GIMP (`plug-in-puppet-warp-watcher`) is notified through inotify, finds the layer that carries the filter and opens the Puppet Warp window. Once that window has drawn its first frame, the hidden dialog is cancelled.
+How it works: the GEGL module (inside GIMP) listens for the generic filter dialog of this operation to appear (a GTK `map` hook, no polling), hides it and writes a trigger file that also contains the title of the image window the dialog belongs to. A small persistent Python process started with GIMP (`plug-in-puppet-warp-watcher`) is notified through inotify, works out which image and layer you clicked and opens the Puppet Warp window for it. Once that window has drawn its first frame, the hidden dialog is cancelled.
+
+Which image and layer opens:
+- **Image**: matched from the window title (it contains `<image name>-<image id>.<n>`), so it is the image in the tab you clicked in, not the first image that happens to have a Puppet Warp filter.
+- **Layer**: the one GIMP is editing. GIMP adds a fresh preview filter to that layer, so it is the layer owning the newest Puppet Warp filter (with two or more on it). Selecting the layer first is not needed.
+- If either lookup fails, the plug-in falls back to the selected layer that carries the filter, then to any layer with the filter in that image.
+- Update `puppet-warp.so`/`.dll` and the Python files together; with an old library and new Python files it still works but cannot tell which image you clicked.
 
 Requirements and limits:
 - The GEGL module must be built **with** `-DPW_HAVE_GTK` and `gtk+-3.0` (on Linux also `-Wl,-z,nodelete`; on Windows the DLL pins itself in memory), see [Build from source](#build-from-source). Without them everything else works, but `fx` keeps opening the generic dialog.
-- Only top-level GTK dialogs are detected (the generic dialog in GIMP 3.2 is one). Developed and tested on GIMP 3.2 on Linux (Wayland); the Windows build is implemented but less tested.
+- Only top-level GTK dialogs are detected (the generic dialog in GIMP 3.2 is one). Developed and tested on GIMP 3.2 on Linux (Wayland) and on Windows (MSYS2 UCRT64 build with GTK 3), including several open images and several filtered layers.
 - The watcher process stays resident while GIMP runs; it has no timers and does no work while idle. The native op and GTK are pre-loaded about 3 seconds after start so that the first `fx` click is not slower than the rest (`PW_WATCH_PREWARM=0` skips this and saves that memory until first use).
 - The editor opened by the watcher has no transient parent, so it may not stay on top of the main window on every window manager.
 - Re-opening from `fx` is slower than from the menu on very large layers (roughly 2 s vs 0.5 s on a ~10000×3500 px layer) because GIMP renders its own preview of the filter while the editor starts.
@@ -198,7 +206,8 @@ When warped areas overlap, depth decides which region renders in front:
 
 ## Troubleshooting & Environment Variables
 
-- `PW_DEBUG=1`: Prints solver iteration counters, deformation mode, viewport compositor timings (`[pw-c-vp]`) and timestamped (`[t=ms]`) milestones of the watcher and editor start-up.
+- `PW_DEBUG=1`: Prints solver iteration counters, deformation mode, viewport compositor timings (`[pw-c-vp]`) and timestamped (`[t=ms]`) milestones of the watcher and editor start-up, including `target: image matched=...` and `target: editing layer id=...` when the watcher picks the image and layer.
+- `fx` opens the wrong image or layer: update the library and the Python files together, restart GIMP, and check the two `target:` lines with `PW_DEBUG=1`.
 - `PW_DEBUG_ROI=1`: With `PW_DEBUG`, also prints one line per GEGL tile (very noisy).
 - `PW_WATCH=0`: Disables the filter-dialog watcher (`PW_WATCH=2`: dry run, only logs what it would close).
 - `PW_WATCH_PREWARM=0`: Do not pre-load the native op and GTK in the watcher process at start-up.

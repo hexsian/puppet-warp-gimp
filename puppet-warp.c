@@ -3368,7 +3368,17 @@ pw_watch_close_idle (gpointer data)
       gchar *ack  = pw_watch_path ("puppet-warp-ack");
 
       g_unlink (ack);                       /* drop any stale ack first */
-      g_file_set_contents (trig, "1", 1, NULL);
+      {
+        /* "1\n<title of the image window the dialog belongs to>": the title
+           contains "<image name>-<image id>.<n>", which the Python side uses
+           to open the editor for the image whose fx entry was clicked. */
+        GtkWindow *par = gtk_window_get_transient_for (GTK_WINDOW (w));
+        const gchar *pt = par ? gtk_window_get_title (par) : NULL;
+        gchar *buf = g_strdup_printf ("1\n%s", pt ? pt : "");
+
+        g_file_set_contents (trig, buf, -1, NULL);
+        g_free (buf);
+      }
       g_free (trig);
       g_free (ack);
 

@@ -4772,7 +4772,41 @@ def _walk_layers(layers):
             pass
 
 
-def _find_watch_target():
+def _read_watch_hint():
+    """Title of the GIMP image window the clicked filter belongs to (written
+    by the C hook after the first line of the trigger file), or ""."""
+    try:
+        with open(WATCH_TRIGGER, "r", encoding="utf-8", errors="replace") as fh:
+            parts = fh.read().split("\n", 1)
+        return parts[1].strip() if len(parts) > 1 else ""
+    except Exception:
+        return ""
+
+
+def _editing_layer(img):
+    """Layer whose filter GIMP's own tool is editing right now.
+
+    The tool adds a fresh preview filter (highest id) to that layer, so the
+    layer owning the newest filter of this op, with 2+ of them, is the one
+    whose fx entry was clicked - even if it is not the selected layer."""
+    best = None            # (filter id, layer, count on that layer)
+    for l in _walk_layers(list(img.get_layers() or [])):
+        ids = []
+        for f in list(l.get_filters() or []):
+            try:
+                if f.get_operation_name() != GEGL_OP_NAME:
+                    continue
+                ids.append(int(f.get_property("id")))
+            except Exception:
+                continue
+        if ids and (best is None or max(ids) > best[0]):
+            best = (max(ids), l, len(ids))
+    if best is not None and best[2] >= 2:
+        return best[1]
+    return None
+
+
+def _find_watch_target(hint=""):
     """Pick (image, drawable): a selected layer that already has the filter,
     else any layer with it, else the first image's selected layer."""
     try:
@@ -4783,7 +4817,31 @@ def _find_watch_target():
     fallback = None
     any_with_filter = None
 
-    for img in images:
+    # The image window title looks like "*[name]-<id>.<n> (...) WxH - GIMP":
+    # scan the image whose fx entry was clicked first, and prefer it.
+    _matched = False
+    if hint:
+        try:
+            _m = [i for i in images
+                  if ("%s-%d." % (i.get_name(), i.get_id())) in hint]
+            if _m:
+                images = _m + [i for i in images if i not in _m]
+                _matched = True
+        except Exception:
+            pass
+    _pwlog(f"target: image matched={_matched}")
+
+    if _matched:
+        try:
+            _el = _editing_layer(images[0])
+        except Exception:
+            _el = None
+        if _el is not None:
+            _pwlog(f"target: editing layer id={_el.get_id()} (preview filter)")
+            _params_cache_put(_el, load_existing_params(_el))
+            return images[0], _el
+
+    for _i, img in enumerate(images):
         try:
             sel = list(img.get_selected_drawables() or [])
         except Exception:
@@ -4808,6 +4866,9 @@ def _find_watch_target():
                         break
             except Exception:
                 pass
+
+        if _matched and _i == 0 and any_with_filter:
+            return any_with_filter
 
     return any_with_filter or fallback
 
@@ -4842,6 +4903,7 @@ class PuppetWarpPlugin(Gimp.PlugIn):
                 return
             if os.environ.get("PW_DEBUG"):
                 _pwlog("watcher: trigger event")
+            hint = _read_watch_hint()
             try:
                 os.unlink(WATCH_TRIGGER)
             except FileNotFoundError:
@@ -4858,13 +4920,17 @@ class PuppetWarpPlugin(Gimp.PlugIn):
             state["retries"] = 0
 
             _WATCH_PENDING[0] = True
-            target = _find_watch_target()
+            target = _find_watch_target(hint)
             _pwlog("watcher: target found" if target else "watcher: no target")
             if target is None:
                 _watch_ack()
                 return
 
             img, drw = target
+            try:
+                _pwlog(f"watcher: chosen image id={img.get_id()} name={img.get_name()!r} layer id={drw.get_id()}")
+            except Exception:
+                pass
             state["busy"] = True
             try:
                 # Run the editor in this (persistent) process. Gimp.ObjectArray
