@@ -15,17 +15,17 @@
 # define PW_TARGET_AVX2 __attribute__((target("avx2,fma")))
 #endif
 
-#ifdef _OPENMP
-#include <omp.h>
+#ifdef _WIN32
+# define WIN32_LEAN_AND_MEAN
+# include <windows.h>
+#else
+# include <pthread.h>
 #endif
 
 /* Filter-dialog watcher (needs GTK; build adds -DPW_HAVE_GTK). */
 #ifdef PW_HAVE_GTK
 # include <gtk/gtk.h>
 # include <glib/gstdio.h>
-# ifdef _WIN32
-#  include <windows.h>
-# endif
 #endif
 
 typedef struct { float x, y; } ArapVec2;
@@ -690,10 +690,10 @@ pw_use_avx2 (void)
 #endif
 }
 
+/* Threads for the parallel loops: PW_THREADS caps them, default one per CPU. */
 static int
-pw_omp_threads (int nbands)
+pw_threads (void)
 {
-#ifdef _OPENMP
   static gsize once = 0;
   static int cap = 1;
 
@@ -703,16 +703,94 @@ pw_omp_threads (int nbands)
 
       cap = e ? atoi (e) : 0;
       if (cap <= 0)
-        cap = omp_get_max_threads ();
-      if (cap < 1)
-        cap = 1;
+        cap = (int) g_get_num_processors ();
       g_once_init_leave (&once, 1);
     }
 
-  return MAX (1, MIN (cap, nbands));
+  return cap;
+}
+
+/* ------------------------------------------------------------------
+ * Multithreading without OpenMP: run fn (ctx, i) for every i in [0, n).
+ * Windows uses the system thread pool; elsewhere helper threads are started
+ * and joined inside the call, so none of them outlives it.  The caller works
+ * too, so a thread that cannot be started is not an error.
+ * ------------------------------------------------------------------ */
+typedef void (*PwTaskFn) (const void *ctx, int i);
+
+#define Pw_MAX_HELPERS 63
+
+typedef struct
+{
+  PwTaskFn     fn;
+  const void   *ctx;
+  int           n;
+  volatile gint next;
+} PwJob;
+
+static void
+pw_job_run (PwJob *job)
+{
+  for (;;)
+    {
+      int i = g_atomic_int_add (&job->next, 1);
+      if (i >= job->n)
+        return;
+      job->fn (job->ctx, i);
+    }
+}
+
+#ifdef _WIN32
+static VOID CALLBACK
+pw_job_work (PTP_CALLBACK_INSTANCE instance, PVOID data, PTP_WORK work)
+{
+  (void) instance;
+  (void) work;
+  pw_job_run (data);
+}
 #else
-  (void) nbands;
-  return 1;
+static void *
+pw_job_thread (void *data)
+{
+  pw_job_run (data);
+  return NULL;
+}
+#endif
+
+/* max_threads <= 0: one thread per CPU. */
+static void
+pw_parallel_for (int n, int max_threads, PwTaskFn fn, const void *ctx)
+{
+  PwJob job = { fn, ctx, n, 0 };
+  int helpers = (max_threads > 0 ? max_threads : (int) g_get_num_processors ()) - 1;
+
+  if (helpers > n - 1)
+    helpers = n - 1;
+  if (helpers > Pw_MAX_HELPERS)
+    helpers = Pw_MAX_HELPERS;
+
+#ifdef _WIN32
+  PTP_WORK work = helpers > 0 ? CreateThreadpoolWork (pw_job_work, &job, NULL)
+                              : NULL;
+  if (work)
+    for (int i = 0; i < helpers; i++)
+      SubmitThreadpoolWork (work);
+  pw_job_run (&job);
+  if (work)
+    {
+      WaitForThreadpoolWorkCallbacks (work, FALSE);
+      CloseThreadpoolWork (work);
+    }
+#else
+  pthread_t thread[Pw_MAX_HELPERS];
+  int started = 0;
+
+  while (started < helpers &&
+         pthread_create (&thread[started], NULL, pw_job_thread, &job) == 0)
+    started++;
+  pw_job_run (&job);
+  for (int i = 0; i < started; i++)
+    pthread_join (thread[i], NULL);
 #endif
 }
 
@@ -1141,6 +1219,57 @@ pw_mip_free (void *handle)
   free (m);
 }
 
+typedef struct
+{
+  const uint8_t * prev;
+  uint8_t * buf;
+  int pw;
+  int ph;
+  int pstride;
+  int nw;
+  int nstride;
+} PwMipJob;
+
+static void
+pw_mip_row (const void *ctx, int task)
+{
+  const PwMipJob *job = ctx;
+  const uint8_t * prev = job->prev;
+  uint8_t * buf = job->buf;
+  int pw = job->pw;
+  int ph = job->ph;
+  int pstride = job->pstride;
+  int nw = job->nw;
+  int nstride = job->nstride;
+  const int y = task;
+
+          int y0 = y * 2;
+          int y1 = (y0 + 1 < ph) ? y0 + 1 : y0;
+          const uint8_t *r0 = prev + (size_t) y0 * (size_t) pstride;
+          const uint8_t *r1 = prev + (size_t) y1 * (size_t) pstride;
+          uint8_t *dst = buf + (size_t) y * (size_t) nstride;
+          int x;
+
+          for (x = 0; x < nw; x++)
+            {
+              int x0 = x * 2;
+              int x1 = (x0 + 1 < pw) ? x0 + 1 : x0;
+              uint32_t c00 = ld32 (r0 + (size_t) x0 * 4u);
+              uint32_t c10 = ld32 (r0 + (size_t) x1 * 4u);
+              uint32_t c01 = ld32 (r1 + (size_t) x0 * 4u);
+              uint32_t c11 = ld32 (r1 + (size_t) x1 * 4u);
+              uint32_t a = ((c00 >> 24) + (c10 >> 24) + (c01 >> 24) + (c11 >> 24) + 2u) >> 2;
+              uint32_t r = (((c00 >> 16) & 255u) + ((c10 >> 16) & 255u) +
+                            ((c01 >> 16) & 255u) + ((c11 >> 16) & 255u) + 2u) >> 2;
+              uint32_t g = (((c00 >> 8) & 255u) + ((c10 >> 8) & 255u) +
+                            ((c01 >> 8) & 255u) + ((c11 >> 8) & 255u) + 2u) >> 2;
+              uint32_t b = ((c00 & 255u) + (c10 & 255u) +
+                            (c01 & 255u) + (c11 & 255u) + 2u) >> 2;
+
+              st32 (dst + (size_t) x * 4u, (a << 24) | (r << 16) | (g << 8) | b);
+            }
+}
+
 PW_EXPORT void *
 pw_mip_new (const void *src_void, int w, int h, int stride)
 {
@@ -1171,7 +1300,6 @@ pw_mip_new (const void *src_void, int w, int h, int stride)
       int nh = (ph + 1) >> 1;
       int nstride;
       uint8_t *buf;
-      int y;
 
       if (nw < 32 || nh < 32)
         break;
@@ -1181,37 +1309,11 @@ pw_mip_new (const void *src_void, int w, int h, int stride)
       if (!buf)
         break;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(nh >= 64)
-#endif
-      for (y = 0; y < nh; y++)
-        {
-          int y0 = y * 2;
-          int y1 = (y0 + 1 < ph) ? y0 + 1 : y0;
-          const uint8_t *r0 = prev + (size_t) y0 * (size_t) pstride;
-          const uint8_t *r1 = prev + (size_t) y1 * (size_t) pstride;
-          uint8_t *dst = buf + (size_t) y * (size_t) nstride;
-          int x;
+{
+        const PwMipJob job = { prev, buf, pw, ph, pstride, nw, nstride };
 
-          for (x = 0; x < nw; x++)
-            {
-              int x0 = x * 2;
-              int x1 = (x0 + 1 < pw) ? x0 + 1 : x0;
-              uint32_t c00 = ld32 (r0 + (size_t) x0 * 4u);
-              uint32_t c10 = ld32 (r0 + (size_t) x1 * 4u);
-              uint32_t c01 = ld32 (r1 + (size_t) x0 * 4u);
-              uint32_t c11 = ld32 (r1 + (size_t) x1 * 4u);
-              uint32_t a = ((c00 >> 24) + (c10 >> 24) + (c01 >> 24) + (c11 >> 24) + 2u) >> 2;
-              uint32_t r = (((c00 >> 16) & 255u) + ((c10 >> 16) & 255u) +
-                            ((c01 >> 16) & 255u) + ((c11 >> 16) & 255u) + 2u) >> 2;
-              uint32_t g = (((c00 >> 8) & 255u) + ((c10 >> 8) & 255u) +
-                            ((c01 >> 8) & 255u) + ((c11 >> 8) & 255u) + 2u) >> 2;
-              uint32_t b = ((c00 & 255u) + (c10 & 255u) +
-                            (c01 & 255u) + (c11 & 255u) + 2u) >> 2;
-
-              st32 (dst + (size_t) x * 4u, (a << 24) | (r << 16) | (g << 8) | b);
-            }
-        }
+        pw_parallel_for (nh, nh >= 64 ? pw_threads () : 1, pw_mip_row, &job);
+      }
 
       m->w[lvl] = nw;
       m->h[lvl] = nh;
@@ -1745,6 +1847,208 @@ warp_tri_fast_clip (const uint8_t *src, int sstride, int sw, int sh,
   return 1;
 }
 
+typedef struct
+{
+  int band_h;
+  int dh;
+  int dw;
+  int dstride;
+  void * dst;
+  int depth_on;
+  int ntris;
+  const PwTriItem * tris;
+  int cols;
+  int rows;
+  float px;
+  float py;
+  double cell_w;
+  double cell_h;
+  const float * verts;
+  double vox;
+  double voy;
+  double vsc;
+  const void * src;
+  int sstride;
+  int sw;
+  int sh;
+  int clamp_edges;
+  PwPrevSpanFn span;
+  const uint8_t * cell_active;
+  int * band_draw;
+} PwPreviewJob;
+
+static void
+pw_preview_band (const void *ctx, int task)
+{
+  const PwPreviewJob *job = ctx;
+  int band_h = job->band_h;
+  int dh = job->dh;
+  int dw = job->dw;
+  int dstride = job->dstride;
+  void * dst = job->dst;
+  int depth_on = job->depth_on;
+  int ntris = job->ntris;
+  const PwTriItem * tris = job->tris;
+  int cols = job->cols;
+  int rows = job->rows;
+  float px = job->px;
+  float py = job->py;
+  double cell_w = job->cell_w;
+  double cell_h = job->cell_h;
+  const float * verts = job->verts;
+  double vox = job->vox;
+  double voy = job->voy;
+  double vsc = job->vsc;
+  const void * src = job->src;
+  int sstride = job->sstride;
+  int sw = job->sw;
+  int sh = job->sh;
+  int clamp_edges = job->clamp_edges;
+  PwPrevSpanFn span = job->span;
+  const uint8_t * cell_active = job->cell_active;
+  int * band_draw = job->band_draw;
+  const int b = task;
+  int r, c, drawn = 0;
+
+      int y0 = b * band_h;
+      int y1 = y0 + band_h;
+
+      if (y1 > dh) y1 = dh;
+      if (y0 >= y1) return;
+
+      for (int yy = y0; yy < y1; yy++)
+        memset ((uint8_t *) dst + (size_t) yy * (size_t) dstride, 0, (size_t) dw * 4u);
+
+      if (depth_on)
+        {
+          uint16_t *zbuf = (uint16_t *) calloc ((size_t) (y1 - y0) * (size_t) dw, sizeof (uint16_t));
+          int ti;
+
+          if (!zbuf)
+            return;
+
+          for (ti = 0; ti < ntris; ti++)
+            {
+              const PwTriItem *it = &tris[ti];
+              int rr, cc, i00, i10, i01, i11;
+              double sv0, sv2, su0, su1;
+              double du0, dv0, du1, dv1, du2, dv2, du3, dv3;
+
+              if (it->qmaxy < (double) y0 || it->qminy >= (double) y1)
+                continue;
+
+              rr = it->r;
+              cc = it->c;
+              i00 = rr * (cols + 1) + cc;
+              i10 = i00 + 1;
+              i01 = i00 + (cols + 1);
+              i11 = i01 + 1;
+
+              sv0 = (double) py + (double) rr * cell_h;
+              sv2 = sv0 + cell_h;
+              su0 = (double) px + (double) cc * cell_w;
+              su1 = su0 + cell_w;
+
+              if (it->which == 0)
+                {
+                  du0 = ((double) verts[2 * i00]     - vox) * vsc;
+                  dv0 = ((double) verts[2 * i00 + 1] - voy) * vsc;
+                  du1 = ((double) verts[2 * i10]     - vox) * vsc;
+                  dv1 = ((double) verts[2 * i10 + 1] - voy) * vsc;
+                  du2 = ((double) verts[2 * i01]     - vox) * vsc;
+                  dv2 = ((double) verts[2 * i01 + 1] - voy) * vsc;
+
+                  drawn += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
+                                              (uint8_t *) dst, dstride, dw, dh,
+                                              du0, dv0, du1, dv1, du2, dv2,
+                                              su0, sv0, su1, sv0, su0, sv2,
+                                              vsc, 1.0,
+                                              y0, y1, 0, clamp_edges,
+                                              it->depth, zbuf, span);
+                }
+              else
+                {
+                  du1 = ((double) verts[2 * i10]     - vox) * vsc;
+                  dv1 = ((double) verts[2 * i10 + 1] - voy) * vsc;
+                  du3 = ((double) verts[2 * i11]     - vox) * vsc;
+                  dv3 = ((double) verts[2 * i11 + 1] - voy) * vsc;
+                  du2 = ((double) verts[2 * i01]     - vox) * vsc;
+                  dv2 = ((double) verts[2 * i01 + 1] - voy) * vsc;
+
+                  drawn += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
+                                              (uint8_t *) dst, dstride, dw, dh,
+                                              du1, dv1, du3, dv3, du2, dv2,
+                                              su1, sv0, su1, sv2, su0, sv2,
+                                              vsc, 1.0,
+                                              y0, y1, 0, clamp_edges,
+                                              it->depth, zbuf, span);
+                }
+            }
+
+          free (zbuf);
+        }
+      else
+        {
+          for (r = 0; r < rows; r++)
+            {
+              double sv0 = (double) py + (double) r * cell_h;
+              double sv2 = sv0 + cell_h;
+              int row_off = r * (cols + 1);
+              int cell_row = r * cols;
+
+              for (c = 0; c < cols; c++)
+                {
+                  if (cell_active && !cell_active[cell_row + c])
+                    continue;
+
+                  int i00 = row_off + c;
+                  int i10 = i00 + 1;
+                  int i01 = i00 + (cols + 1);
+                  int i11 = i01 + 1;
+
+                  double su0 = (double) px + (double) c * cell_w;
+                  double su1 = su0 + cell_w;
+
+                  double du0 = ((double) verts[2 * i00]     - vox) * vsc;
+                  double dv0 = ((double) verts[2 * i00 + 1] - voy) * vsc;
+                  double du1 = ((double) verts[2 * i10]     - vox) * vsc;
+                  double dv1 = ((double) verts[2 * i10 + 1] - voy) * vsc;
+                  double du2 = ((double) verts[2 * i01]     - vox) * vsc;
+                  double dv2 = ((double) verts[2 * i01 + 1] - voy) * vsc;
+                  double du3 = ((double) verts[2 * i11]     - vox) * vsc;
+                  double dv3 = ((double) verts[2 * i11 + 1] - voy) * vsc;
+
+                  double qminx = fmin (fmin (du0, du1), fmin (du2, du3));
+                  double qmaxx = fmax (fmax (du0, du1), fmax (du2, du3));
+                  double qminy = fmin (fmin (dv0, dv1), fmin (dv2, dv3));
+                  double qmaxy = fmax (fmax (dv0, dv1), fmax (dv2, dv3));
+
+                  if (qmaxx < 0.0 || qminx >= (double) dw ||
+                      qmaxy < (double) y0 || qminy >= (double) y1)
+                    continue;
+
+                  drawn += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
+                                              (uint8_t *) dst, dstride, dw, dh,
+                                              du0, dv0, du1, dv1, du2, dv2,
+                                              su0, sv0, su1, sv0, su0, sv2,
+                                              vsc, 1.0,
+                                              y0, y1, 0, clamp_edges,
+                                              0, NULL, span);
+
+                  drawn += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
+                                              (uint8_t *) dst, dstride, dw, dh,
+                                              du1, dv1, du3, dv3, du2, dv2,
+                                              su1, sv0, su1, sv2, su0, sv2,
+                                              vsc, 1.0,
+                                              y0, y1, 0, clamp_edges,
+                                              0, NULL, span);
+                }
+            }
+        }
+    
+      band_draw[b] = drawn;
+}
+
 static int
 pw_render_preview_view_impl (void *src, int sw, int sh, int sstride,
                              void *dst, int dw, int dh, int dstride,
@@ -1765,6 +2069,7 @@ pw_render_preview_view_impl (void *src, int sw, int sh, int sstride,
   int nbands = 1;
   int band_h;
   int b;
+  int band_draw[16] = { 0 };
   PwPrevSpanFn span;
   PwTriItem *tris = NULL;
   int ntris = 0;
@@ -1873,8 +2178,7 @@ pw_render_preview_view_impl (void *src, int sw, int sh, int sstride,
         qsort (tris, (size_t) ntris, sizeof (PwTriItem), pw_cmp_tri_item);
     }
 
-#ifdef _OPENMP
-  nbands = omp_get_max_threads ();
+  nbands = pw_threads ();
   if (nbands < 1) nbands = 1;
   if (nbands > 16) nbands = 16;
 
@@ -1884,152 +2188,18 @@ pw_render_preview_view_impl (void *src, int sw, int sh, int sstride,
       nbands = (dh + min_band - 1) / min_band;
     if (nbands < 1) nbands = 1;
   }
-#endif
 
   band_h = (dh + nbands - 1) / nbands;
   if (band_h < 1) band_h = 1;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:draw) private(r, c)
-#endif
+{
+    const PwPreviewJob job = { band_h, dh, dw, dstride, dst, depth_on, ntris, tris, cols, rows, px, py, cell_w, cell_h, verts, vox, voy, vsc, src, sstride, sw, sh, clamp_edges, span, cell_active, band_draw };
+
+    pw_parallel_for (nbands, pw_threads (), pw_preview_band, &job);
+  }
+
   for (b = 0; b < nbands; b++)
-    {
-      int y0 = b * band_h;
-      int y1 = y0 + band_h;
-
-      if (y1 > dh) y1 = dh;
-      if (y0 >= y1) continue;
-
-      for (int yy = y0; yy < y1; yy++)
-        memset ((uint8_t *) dst + (size_t) yy * (size_t) dstride, 0, (size_t) dw * 4u);
-
-      if (depth_on)
-        {
-          uint16_t *zbuf = (uint16_t *) calloc ((size_t) (y1 - y0) * (size_t) dw, sizeof (uint16_t));
-          int ti;
-
-          if (!zbuf)
-            continue;
-
-          for (ti = 0; ti < ntris; ti++)
-            {
-              const PwTriItem *it = &tris[ti];
-              int rr, cc, i00, i10, i01, i11;
-              double sv0, sv2, su0, su1;
-              double du0, dv0, du1, dv1, du2, dv2, du3, dv3;
-
-              if (it->qmaxy < (double) y0 || it->qminy >= (double) y1)
-                continue;
-
-              rr = it->r;
-              cc = it->c;
-              i00 = rr * (cols + 1) + cc;
-              i10 = i00 + 1;
-              i01 = i00 + (cols + 1);
-              i11 = i01 + 1;
-
-              sv0 = (double) py + (double) rr * cell_h;
-              sv2 = sv0 + cell_h;
-              su0 = (double) px + (double) cc * cell_w;
-              su1 = su0 + cell_w;
-
-              if (it->which == 0)
-                {
-                  du0 = ((double) verts[2 * i00]     - vox) * vsc;
-                  dv0 = ((double) verts[2 * i00 + 1] - voy) * vsc;
-                  du1 = ((double) verts[2 * i10]     - vox) * vsc;
-                  dv1 = ((double) verts[2 * i10 + 1] - voy) * vsc;
-                  du2 = ((double) verts[2 * i01]     - vox) * vsc;
-                  dv2 = ((double) verts[2 * i01 + 1] - voy) * vsc;
-
-                  draw += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
-                                              (uint8_t *) dst, dstride, dw, dh,
-                                              du0, dv0, du1, dv1, du2, dv2,
-                                              su0, sv0, su1, sv0, su0, sv2,
-                                              vsc, 1.0,
-                                              y0, y1, 0, clamp_edges,
-                                              it->depth, zbuf, span);
-                }
-              else
-                {
-                  du1 = ((double) verts[2 * i10]     - vox) * vsc;
-                  dv1 = ((double) verts[2 * i10 + 1] - voy) * vsc;
-                  du3 = ((double) verts[2 * i11]     - vox) * vsc;
-                  dv3 = ((double) verts[2 * i11 + 1] - voy) * vsc;
-                  du2 = ((double) verts[2 * i01]     - vox) * vsc;
-                  dv2 = ((double) verts[2 * i01 + 1] - voy) * vsc;
-
-                  draw += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
-                                              (uint8_t *) dst, dstride, dw, dh,
-                                              du1, dv1, du3, dv3, du2, dv2,
-                                              su1, sv0, su1, sv2, su0, sv2,
-                                              vsc, 1.0,
-                                              y0, y1, 0, clamp_edges,
-                                              it->depth, zbuf, span);
-                }
-            }
-
-          free (zbuf);
-        }
-      else
-        {
-          for (r = 0; r < rows; r++)
-            {
-              double sv0 = (double) py + (double) r * cell_h;
-              double sv2 = sv0 + cell_h;
-              int row_off = r * (cols + 1);
-              int cell_row = r * cols;
-
-              for (c = 0; c < cols; c++)
-                {
-                  if (cell_active && !cell_active[cell_row + c])
-                    continue;
-
-                  int i00 = row_off + c;
-                  int i10 = i00 + 1;
-                  int i01 = i00 + (cols + 1);
-                  int i11 = i01 + 1;
-
-                  double su0 = (double) px + (double) c * cell_w;
-                  double su1 = su0 + cell_w;
-
-                  double du0 = ((double) verts[2 * i00]     - vox) * vsc;
-                  double dv0 = ((double) verts[2 * i00 + 1] - voy) * vsc;
-                  double du1 = ((double) verts[2 * i10]     - vox) * vsc;
-                  double dv1 = ((double) verts[2 * i10 + 1] - voy) * vsc;
-                  double du2 = ((double) verts[2 * i01]     - vox) * vsc;
-                  double dv2 = ((double) verts[2 * i01 + 1] - voy) * vsc;
-                  double du3 = ((double) verts[2 * i11]     - vox) * vsc;
-                  double dv3 = ((double) verts[2 * i11 + 1] - voy) * vsc;
-
-                  double qminx = fmin (fmin (du0, du1), fmin (du2, du3));
-                  double qmaxx = fmax (fmax (du0, du1), fmax (du2, du3));
-                  double qminy = fmin (fmin (dv0, dv1), fmin (dv2, dv3));
-                  double qmaxy = fmax (fmax (dv0, dv1), fmax (dv2, dv3));
-
-                  if (qmaxx < 0.0 || qminx >= (double) dw ||
-                      qmaxy < (double) y0 || qminy >= (double) y1)
-                    continue;
-
-                  draw += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
-                                              (uint8_t *) dst, dstride, dw, dh,
-                                              du0, dv0, du1, dv1, du2, dv2,
-                                              su0, sv0, su1, sv0, su0, sv2,
-                                              vsc, 1.0,
-                                              y0, y1, 0, clamp_edges,
-                                              0, NULL, span);
-
-                  draw += warp_tri_fast_clip ((const uint8_t *) src, sstride, sw, sh,
-                                              (uint8_t *) dst, dstride, dw, dh,
-                                              du1, dv1, du3, dv3, du2, dv2,
-                                              su1, sv0, su1, sv2, su0, sv2,
-                                              vsc, 1.0,
-                                              y0, y1, 0, clamp_edges,
-                                              0, NULL, span);
-                }
-            }
-        }
-    }
+    draw += band_draw[b];
 
   free (tris);
   return draw;
@@ -2180,6 +2350,284 @@ pw_blit_layer_band (uint8_t *dst, int dw, int dstride, int y0, int y1,
   }
 }
 
+typedef struct
+{
+  int band_h;
+  int dh;
+  int dw;
+  uint8_t * dst;
+  int dstride;
+  double zoom;
+  double ck_step;
+  const uint32_t * ck_rows;
+  int ck_w;
+  int cx0;
+  int cx1;
+  int cy0;
+  int cy1;
+  uint32_t bg_win;
+  double pan_x;
+  double pan_y;
+  const uint8_t * bg;
+  int bg_w;
+  int bg_h;
+  int bg_stride;
+  const PwMip * bg_mip;
+  float bg_ox;
+  float bg_oy;
+  float bg_alpha;
+  const uint8_t * fg;
+  int fg_w;
+  int fg_h;
+  int fg_stride;
+  const PwMip * fg_mip;
+  float fg_ox;
+  float fg_oy;
+  float fg_alpha;
+  PwPrevSpanFn span;
+  uint32_t op_a255;
+  const uint8_t * src;
+  int orig_mode;
+  int sw;
+  int sh;
+  int sstride;
+  const PwMip * src_mip;
+  float opacity;
+  uint8_t * wbuf;
+  int ntris;
+  const PwTriItem * tris;
+  int cols;
+  float px;
+  float py;
+  double cell_w;
+  double cell_h;
+  double msx_sc;
+  double msy_sc;
+  const uint8_t * sbuf;
+  int msstride;
+  int msw;
+  int msh;
+  const double * svx;
+  const double * svy;
+  double src_sc_avg;
+  int clamp_edges;
+  int * band_draw;
+} PwViewportJob;
+
+static void
+pw_viewport_band (const void *ctx, int task)
+{
+  const PwViewportJob *job = ctx;
+  int band_h = job->band_h;
+  int dh = job->dh;
+  int dw = job->dw;
+  uint8_t * dst = job->dst;
+  int dstride = job->dstride;
+  double zoom = job->zoom;
+  double ck_step = job->ck_step;
+  const uint32_t * ck_rows = job->ck_rows;
+  int ck_w = job->ck_w;
+  int cx0 = job->cx0;
+  int cx1 = job->cx1;
+  int cy0 = job->cy0;
+  int cy1 = job->cy1;
+  uint32_t bg_win = job->bg_win;
+  double pan_x = job->pan_x;
+  double pan_y = job->pan_y;
+  const uint8_t * bg = job->bg;
+  int bg_w = job->bg_w;
+  int bg_h = job->bg_h;
+  int bg_stride = job->bg_stride;
+  const PwMip * bg_mip = job->bg_mip;
+  float bg_ox = job->bg_ox;
+  float bg_oy = job->bg_oy;
+  float bg_alpha = job->bg_alpha;
+  const uint8_t * fg = job->fg;
+  int fg_w = job->fg_w;
+  int fg_h = job->fg_h;
+  int fg_stride = job->fg_stride;
+  const PwMip * fg_mip = job->fg_mip;
+  float fg_ox = job->fg_ox;
+  float fg_oy = job->fg_oy;
+  float fg_alpha = job->fg_alpha;
+  PwPrevSpanFn span = job->span;
+  uint32_t op_a255 = job->op_a255;
+  const uint8_t * src = job->src;
+  int orig_mode = job->orig_mode;
+  int sw = job->sw;
+  int sh = job->sh;
+  int sstride = job->sstride;
+  const PwMip * src_mip = job->src_mip;
+  float opacity = job->opacity;
+  uint8_t * wbuf = job->wbuf;
+  int ntris = job->ntris;
+  const PwTriItem * tris = job->tris;
+  int cols = job->cols;
+  float px = job->px;
+  float py = job->py;
+  double cell_w = job->cell_w;
+  double cell_h = job->cell_h;
+  double msx_sc = job->msx_sc;
+  double msy_sc = job->msy_sc;
+  const uint8_t * sbuf = job->sbuf;
+  int msstride = job->msstride;
+  int msw = job->msw;
+  int msh = job->msh;
+  const double * svx = job->svx;
+  const double * svy = job->svy;
+  double src_sc_avg = job->src_sc_avg;
+  int clamp_edges = job->clamp_edges;
+  int * band_draw = job->band_draw;
+  const int b = task;
+  int drawn = 0;
+
+      int y0 = b * band_h;
+      int y1 = y0 + band_h;
+      int bh;
+      int yy, xx;
+      double ck_inv_zstep = 1.0 / (zoom * ck_step);
+
+      if (y1 > dh) y1 = dh;
+      if (y0 >= y1) return;
+      bh = y1 - y0;
+
+      /* 1. Window background + precomputed checkerboard */
+      for (yy = y0; yy < y1; yy++)
+        {
+          uint8_t *row = dst + (size_t) yy * (size_t) dstride;
+          uint32_t *row32 = (uint32_t *) row;
+
+          if (ck_rows && yy >= cy0 && yy < cy1)
+            {
+              int rck = (int) floor (((double) yy + 0.5 - pan_y) * ck_inv_zstep);
+
+              for (xx = 0; xx < cx0; xx++)
+                row32[xx] = bg_win;
+
+              memcpy (row32 + cx0,
+                      ck_rows + (size_t) (rck & 1) * (size_t) ck_w,
+                      (size_t) ck_w * sizeof (uint32_t));
+
+              for (xx = cx1; xx < dw; xx++)
+                row32[xx] = bg_win;
+            }
+          else
+            {
+              for (xx = 0; xx < dw; xx++)
+                row32[xx] = bg_win;
+            }
+        }
+
+      /* 2. Layers Below */
+      if (bg)
+        pw_blit_layer_band (dst, dw, dstride, y0, y1,
+                            pan_x, pan_y, zoom,
+                            bg, bg_w, bg_h, bg_stride, bg_mip,
+                            (double) bg_ox, (double) bg_oy, bg_alpha, span);
+
+      /* 3. Active Layer (Original or Warped, with Opacity) */
+      if (op_a255 > 0u && src)
+        {
+          if (orig_mode)
+            {
+              pw_blit_layer_band (dst, dw, dstride, y0, y1,
+                                  pan_x, pan_y, zoom,
+                                  src, sw, sh, sstride, src_mip,
+                                  0.0, 0.0, opacity, span);
+              drawn++;
+            }
+          else
+            {
+              uint8_t *wtarget = dst;
+              int wstride = dstride;
+              int ti;
+
+              if (wbuf)
+                {
+                  wstride = dw * 4;
+                  wtarget = wbuf;
+                  memset (wbuf + (size_t) y0 * (size_t) wstride, 0,
+                          (size_t) bh * (size_t) wstride);
+                }
+
+              for (ti = 0; ti < ntris; ti++)
+                {
+                  const PwTriItem *it = &tris[ti];
+                  int rr, cc, i00, i10, i01, i11;
+                  double sv0, sv2, su0, su1;
+
+                  if (it->qmaxy < (double) y0 || it->qminy >= (double) y1)
+                    continue;
+
+                  rr = it->r;
+                  cc = it->c;
+                  i00 = rr * (cols + 1) + cc;
+                  i10 = i00 + 1;
+                  i01 = i00 + (cols + 1);
+                  i11 = i01 + 1;
+
+                  sv0 = ((double) py + (double) rr * cell_h) * msy_sc;
+                  sv2 = sv0 + cell_h * msy_sc;
+                  su0 = ((double) px + (double) cc * cell_w) * msx_sc;
+                  su1 = su0 + cell_w * msx_sc;
+
+                  if (it->which == 0)
+                    {
+                      drawn += warp_tri_fast_clip (sbuf, msstride, msw, msh,
+                                                  wtarget, wstride, dw, dh,
+                                                  svx[i00], svy[i00],
+                                                  svx[i10], svy[i10],
+                                                  svx[i01], svy[i01],
+                                                  su0, sv0, su1, sv0, su0, sv2,
+                                                  zoom, src_sc_avg,
+                                                  y0, y1, 0, clamp_edges,
+                                                  0, NULL, span);
+                    }
+                  else
+                    {
+                      drawn += warp_tri_fast_clip (sbuf, msstride, msw, msh,
+                                                  wtarget, wstride, dw, dh,
+                                                  svx[i10], svy[i10],
+                                                  svx[i11], svy[i11],
+                                                  svx[i01], svy[i01],
+                                                  su1, sv0, su1, sv2, su0, sv2,
+                                                  zoom, src_sc_avg,
+                                                  y0, y1, 0, clamp_edges,
+                                                  0, NULL, span);
+                    }
+                }
+
+              if (wbuf)
+                {
+                  for (yy = y0; yy < y1; yy++)
+                    {
+                      const uint32_t *wrow = (const uint32_t *) (wbuf + (size_t) yy * (size_t) wstride);
+                      uint8_t *drow = dst + (size_t) yy * (size_t) dstride;
+                      for (xx = 0; xx < dw; xx++)
+                        {
+                          uint32_t col = wrow[xx];
+                          if (col)
+                            {
+                              uint32_t sc = pw_scale_argb32 (col, op_a255);
+                              if (sc >> 24)
+                                blend_over (drow + (size_t) xx * 4u, sc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+      /* 4. Layers Above */
+      if (fg)
+        pw_blit_layer_band (dst, dw, dstride, y0, y1,
+                            pan_x, pan_y, zoom,
+                            fg, fg_w, fg_h, fg_stride, fg_mip,
+                            (double) fg_ox, (double) fg_oy, fg_alpha, span);
+    
+      band_draw[b] = drawn;
+}
+
 PW_EXPORT int
 pw_render_viewport (void *dst_void, int dw, int dh, int dstride,
                     float pan_x_f, float pan_y_f, float zoom_f,
@@ -2210,6 +2658,7 @@ pw_render_viewport (void *dst_void, int dw, int dh, int dstride,
   double invc, invr, cell_w, cell_h, ck_step;
   int cx0, cx1, cy0, cy1, ck_w;
   int nbands = 1, band_h, b;
+  int band_draw[16] = { 0 };
   int draw = 0;
   uint32_t op_a255;
   PwPrevSpanFn span;
@@ -2426,8 +2875,7 @@ pw_render_viewport (void *dst_void, int dw, int dh, int dstride,
         }
     }
 
-#ifdef _OPENMP
-  nbands = omp_get_max_threads ();
+  nbands = pw_threads ();
   if (nbands < 1) nbands = 1;
   if (nbands > 16) nbands = 16;
 
@@ -2437,160 +2885,18 @@ pw_render_viewport (void *dst_void, int dw, int dh, int dstride,
       nbands = (dh + min_band - 1) / min_band;
     if (nbands < 1) nbands = 1;
   }
-#endif
 
   band_h = (dh + nbands - 1) / nbands;
   if (band_h < 1) band_h = 1;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(+:draw)
-#endif
+{
+    const PwViewportJob job = { band_h, dh, dw, dst, dstride, zoom, ck_step, ck_rows, ck_w, cx0, cx1, cy0, cy1, bg_win, pan_x, pan_y, bg, bg_w, bg_h, bg_stride, bg_mip, bg_ox, bg_oy, bg_alpha, fg, fg_w, fg_h, fg_stride, fg_mip, fg_ox, fg_oy, fg_alpha, span, op_a255, src, orig_mode, sw, sh, sstride, src_mip, opacity, wbuf, ntris, tris, cols, px, py, cell_w, cell_h, msx_sc, msy_sc, sbuf, msstride, msw, msh, svx, svy, src_sc_avg, clamp_edges, band_draw };
+
+    pw_parallel_for (nbands, pw_threads (), pw_viewport_band, &job);
+  }
+
   for (b = 0; b < nbands; b++)
-    {
-      int y0 = b * band_h;
-      int y1 = y0 + band_h;
-      int bh;
-      int yy, xx;
-      double ck_inv_zstep = 1.0 / (zoom * ck_step);
-
-      if (y1 > dh) y1 = dh;
-      if (y0 >= y1) continue;
-      bh = y1 - y0;
-
-      /* 1. Window background + precomputed checkerboard */
-      for (yy = y0; yy < y1; yy++)
-        {
-          uint8_t *row = dst + (size_t) yy * (size_t) dstride;
-          uint32_t *row32 = (uint32_t *) row;
-
-          if (ck_rows && yy >= cy0 && yy < cy1)
-            {
-              int rck = (int) floor (((double) yy + 0.5 - pan_y) * ck_inv_zstep);
-
-              for (xx = 0; xx < cx0; xx++)
-                row32[xx] = bg_win;
-
-              memcpy (row32 + cx0,
-                      ck_rows + (size_t) (rck & 1) * (size_t) ck_w,
-                      (size_t) ck_w * sizeof (uint32_t));
-
-              for (xx = cx1; xx < dw; xx++)
-                row32[xx] = bg_win;
-            }
-          else
-            {
-              for (xx = 0; xx < dw; xx++)
-                row32[xx] = bg_win;
-            }
-        }
-
-      /* 2. Layers Below */
-      if (bg)
-        pw_blit_layer_band (dst, dw, dstride, y0, y1,
-                            pan_x, pan_y, zoom,
-                            bg, bg_w, bg_h, bg_stride, bg_mip,
-                            (double) bg_ox, (double) bg_oy, bg_alpha, span);
-
-      /* 3. Active Layer (Original or Warped, with Opacity) */
-      if (op_a255 > 0u && src)
-        {
-          if (orig_mode)
-            {
-              pw_blit_layer_band (dst, dw, dstride, y0, y1,
-                                  pan_x, pan_y, zoom,
-                                  src, sw, sh, sstride, src_mip,
-                                  0.0, 0.0, opacity, span);
-              draw++;
-            }
-          else
-            {
-              uint8_t *wtarget = dst;
-              int wstride = dstride;
-              int ti;
-
-              if (wbuf)
-                {
-                  wstride = dw * 4;
-                  wtarget = wbuf;
-                  memset (wbuf + (size_t) y0 * (size_t) wstride, 0,
-                          (size_t) bh * (size_t) wstride);
-                }
-
-              for (ti = 0; ti < ntris; ti++)
-                {
-                  const PwTriItem *it = &tris[ti];
-                  int rr, cc, i00, i10, i01, i11;
-                  double sv0, sv2, su0, su1;
-
-                  if (it->qmaxy < (double) y0 || it->qminy >= (double) y1)
-                    continue;
-
-                  rr = it->r;
-                  cc = it->c;
-                  i00 = rr * (cols + 1) + cc;
-                  i10 = i00 + 1;
-                  i01 = i00 + (cols + 1);
-                  i11 = i01 + 1;
-
-                  sv0 = ((double) py + (double) rr * cell_h) * msy_sc;
-                  sv2 = sv0 + cell_h * msy_sc;
-                  su0 = ((double) px + (double) cc * cell_w) * msx_sc;
-                  su1 = su0 + cell_w * msx_sc;
-
-                  if (it->which == 0)
-                    {
-                      draw += warp_tri_fast_clip (sbuf, msstride, msw, msh,
-                                                  wtarget, wstride, dw, dh,
-                                                  svx[i00], svy[i00],
-                                                  svx[i10], svy[i10],
-                                                  svx[i01], svy[i01],
-                                                  su0, sv0, su1, sv0, su0, sv2,
-                                                  zoom, src_sc_avg,
-                                                  y0, y1, 0, clamp_edges,
-                                                  0, NULL, span);
-                    }
-                  else
-                    {
-                      draw += warp_tri_fast_clip (sbuf, msstride, msw, msh,
-                                                  wtarget, wstride, dw, dh,
-                                                  svx[i10], svy[i10],
-                                                  svx[i11], svy[i11],
-                                                  svx[i01], svy[i01],
-                                                  su1, sv0, su1, sv2, su0, sv2,
-                                                  zoom, src_sc_avg,
-                                                  y0, y1, 0, clamp_edges,
-                                                  0, NULL, span);
-                    }
-                }
-
-              if (wbuf)
-                {
-                  for (yy = y0; yy < y1; yy++)
-                    {
-                      const uint32_t *wrow = (const uint32_t *) (wbuf + (size_t) yy * (size_t) wstride);
-                      uint8_t *drow = dst + (size_t) yy * (size_t) dstride;
-                      for (xx = 0; xx < dw; xx++)
-                        {
-                          uint32_t col = wrow[xx];
-                          if (col)
-                            {
-                              uint32_t sc = pw_scale_argb32 (col, op_a255);
-                              if (sc >> 24)
-                                blend_over (drow + (size_t) xx * 4u, sc);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-      /* 4. Layers Above */
-      if (fg)
-        pw_blit_layer_band (dst, dw, dstride, y0, y1,
-                            pan_x, pan_y, zoom,
-                            fg, fg_w, fg_h, fg_stride, fg_mip,
-                            (double) fg_ox, (double) fg_oy, fg_alpha, span);
-    }
+    draw += band_draw[b];
 
   if (wbuf_locked)
     g_mutex_unlock (&pw_vp_wbuf_lock);
@@ -2601,6 +2907,221 @@ pw_render_viewport (void *dst_void, int dw, int dh, int dstride,
   free (tris);
 
   return draw > 0 ? draw : 1;
+}
+
+typedef struct
+{
+  const GeglRectangle * roi;
+  float * shared_src;
+  GeglRectangle ext;
+  const float * dxs;
+  const float * dys;
+  int cols;
+  int rows;
+  float ow;
+  float oh;
+  float pad_sx;
+  float pad_sy;
+  GeglBuffer * input;
+  GeglBuffer * output;
+  int don;
+  int nsorted_tris;
+  const PwTriItem * sorted_tris;
+  gboolean clamp_src;
+  double cx0;
+  double cy0;
+  double cx1;
+  double cy1;
+  double det_min;
+  PwSpanFn span_fn;
+} PwApplyJob;
+
+static void
+pw_apply_band (const void *ctx, int task)
+{
+  const PwApplyJob *job = ctx;
+  const GeglRectangle * roi = job->roi;
+  float * shared_src = job->shared_src;
+  GeglRectangle ext = job->ext;
+  const float * dxs = job->dxs;
+  const float * dys = job->dys;
+  int cols = job->cols;
+  int rows = job->rows;
+  float ow = job->ow;
+  float oh = job->oh;
+  float pad_sx = job->pad_sx;
+  float pad_sy = job->pad_sy;
+  GeglBuffer * input = job->input;
+  GeglBuffer * output = job->output;
+  int don = job->don;
+  int nsorted_tris = job->nsorted_tris;
+  const PwTriItem * sorted_tris = job->sorted_tris;
+  gboolean clamp_src = job->clamp_src;
+  double cx0 = job->cx0;
+  double cy0 = job->cy0;
+  double cx1 = job->cx1;
+  double cy1 = job->cy1;
+  double det_min = job->det_min;
+  PwSpanFn span_fn = job->span_fn;
+  const int bi = task;
+
+        GeglRectangle band;
+        GeglRectangle need;
+        PwSrc src;
+        float *band_src = NULL;
+        float *tile;
+        gsize npix;
+        int r, c;
+
+        band.x = roi->x;
+        band.y = roi->y + bi * PW_BAND_H;
+        band.width = roi->width;
+        band.height = MIN (PW_BAND_H, roi->y + roi->height - band.y);
+
+        npix = (gsize) band.width * (gsize) band.height;
+        tile = g_try_new0 (float, npix * 4);
+        if (!tile)
+          return;
+
+        if (shared_src != NULL)
+          {
+            src.buf = shared_src;
+            src.rect = ext;
+          }
+        else if (pw_band_source (dxs, dys, cols, rows, ow, oh, pad_sx, pad_sy,
+                                 &band, &ext, &need))
+          {
+            band_src = pw_try_fetch (input, &need);
+            src.buf = band_src;
+            src.rect = need;
+          }
+        else
+          {
+            src.buf = NULL;
+          }
+
+        if (src.buf)
+          {
+            if (don)
+              {
+                int *zbuf = g_try_new (int, npix);
+                gsize zi;
+                int ti;
+
+                if (zbuf)
+                  {
+                    for (zi = 0; zi < npix; zi++)
+                      zbuf[zi] = -1000000;
+
+                    for (ti = 0; ti < nsorted_tris; ti++)
+                      {
+                        const PwTriItem *it = &sorted_tris[ti];
+                        int i00, i10, i01, i11;
+                        float x0, y0, x1, y1, x2, y2, x3, y3;
+
+                        if (it->qmaxx < (double) band.x ||
+                            it->qminx > (double) (band.x + band.width) ||
+                            it->qmaxy < (double) band.y ||
+                            it->qminy > (double) (band.y + band.height))
+                          continue;
+
+                        r = it->r;
+                        c = it->c;
+                        i00 = r * (cols + 1) + c;
+                        i10 = i00 + 1;
+                        i01 = i00 + (cols + 1);
+                        i11 = i01 + 1;
+
+                        x0 = (float) c       * ow / cols + pad_sx;
+                        y0 = (float) r       * oh / rows + pad_sy;
+                        x1 = (float) (c + 1) * ow / cols + pad_sx;
+                        y1 = y0;
+                        x2 = x0;
+                        y2 = (float) (r + 1) * oh / rows + pad_sy;
+                        x3 = x1;
+                        y3 = y2;
+
+                        if (it->which == 0)
+                          warp_tri (&src, tile, &band,
+                                    dxs[i00], dys[i00],
+                                    dxs[i10], dys[i10],
+                                    dxs[i01], dys[i01],
+                                    x0, y0,
+                                    x1, y1,
+                                    x2, y2,
+                                    clamp_src, cx0, cy0, cx1, cy1,
+                                    det_min, it->depth, zbuf, span_fn);
+                        else
+                          warp_tri (&src, tile, &band,
+                                    dxs[i10], dys[i10],
+                                    dxs[i11], dys[i11],
+                                    dxs[i01], dys[i01],
+                                    x1, y1,
+                                    x3, y3,
+                                    x2, y2,
+                                    clamp_src, cx0, cy0, cx1, cy1,
+                                    det_min, it->depth, zbuf, span_fn);
+                      }
+
+                    g_free (zbuf);
+                  }
+              }
+            else
+              {
+                for (r = 0; r < rows; r++)
+                  for (c = 0; c < cols; c++)
+                    {
+                      int i00 = r * (cols + 1) + c;
+                      int i10 = i00 + 1;
+                      int i01 = i00 + (cols + 1);
+                      int i11 = i01 + 1;
+
+                      float qminx = fminf (fminf (dxs[i00], dxs[i10]), fminf (dxs[i01], dxs[i11]));
+                      float qmaxx = fmaxf (fmaxf (dxs[i00], dxs[i10]), fmaxf (dxs[i01], dxs[i11]));
+                      float qminy = fminf (fminf (dys[i00], dys[i10]), fminf (dys[i01], dys[i11]));
+                      float qmaxy = fmaxf (fmaxf (dys[i00], dys[i10]), fmaxf (dys[i01], dys[i11]));
+
+                      if (qmaxx < (float) band.x || qminx > (float) (band.x + band.width) ||
+                          qmaxy < (float) band.y || qminy > (float) (band.y + band.height))
+                        continue;
+
+                      float x0 = (float) c       * ow / cols + pad_sx;
+                      float y0 = (float) r       * oh / rows + pad_sy;
+                      float x1 = (float) (c + 1) * ow / cols + pad_sx;
+                      float y1 = y0;
+                      float x2 = x0;
+                      float y2 = (float) (r + 1) * oh / rows + pad_sy;
+                      float x3 = x1;
+                      float y3 = y2;
+
+                      warp_tri (&src, tile, &band,
+                                dxs[i00], dys[i00],
+                                dxs[i10], dys[i10],
+                                dxs[i01], dys[i01],
+                                x0, y0,
+                                x1, y1,
+                                x2, y2,
+                                clamp_src, cx0, cy0, cx1, cy1,
+                                det_min, 0, NULL, span_fn);
+
+                      warp_tri (&src, tile, &band,
+                                dxs[i10], dys[i10],
+                                dxs[i11], dys[i11],
+                                dxs[i01], dys[i01],
+                                x1, y1,
+                                x3, y3,
+                                x2, y2,
+                                clamp_src, cx0, cy0, cx1, cy1,
+                                det_min, 0, NULL, span_fn);
+                    }
+              }
+          }
+
+        gegl_buffer_set (output, &band, 0, babl_format ("RGBA float"), tile,
+                         GEGL_AUTO_ROWSTRIDE);
+
+        g_free (tile);
+        g_free (band_src);
 }
 
 static gboolean
@@ -2974,176 +3495,17 @@ puppet_warp_process (GeglOperation       *operation,
 
   {
     int nbands = (roi->height + PW_BAND_H - 1) / PW_BAND_H;
-    int nthreads = pw_omp_threads (nbands);
-    int bi;
+    int nthreads = pw_threads ();
 
     /* Avoid multi-thread RAM explosion when per-band buffers replace shared_src. */
     if (shared_src == NULL && ext_pix > (gsize) 16000000 && nthreads > 4)
       nthreads = 4;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
-#endif
-    for (bi = 0; bi < nbands; bi++)
-      {
-        GeglRectangle band;
-        GeglRectangle need;
-        PwSrc src;
-        float *band_src = NULL;
-        float *tile;
-        gsize npix;
-        int r, c;
+{
+      const PwApplyJob job = { roi, shared_src, ext, dxs, dys, cols, rows, ow, oh, pad_sx, pad_sy, input, output, don, nsorted_tris, sorted_tris, clamp_src, cx0, cy0, cx1, cy1, det_min, span_fn };
 
-        band.x = roi->x;
-        band.y = roi->y + bi * PW_BAND_H;
-        band.width = roi->width;
-        band.height = MIN (PW_BAND_H, roi->y + roi->height - band.y);
-
-        npix = (gsize) band.width * (gsize) band.height;
-        tile = g_try_new0 (float, npix * 4);
-        if (!tile)
-          continue;
-
-        if (shared_src != NULL)
-          {
-            src.buf = shared_src;
-            src.rect = ext;
-          }
-        else if (pw_band_source (dxs, dys, cols, rows, ow, oh, pad_sx, pad_sy,
-                                 &band, &ext, &need))
-          {
-            band_src = pw_try_fetch (input, &need);
-            src.buf = band_src;
-            src.rect = need;
-          }
-        else
-          {
-            src.buf = NULL;
-          }
-
-        if (src.buf)
-          {
-            if (don)
-              {
-                int *zbuf = g_try_new (int, npix);
-                gsize zi;
-                int ti;
-
-                if (zbuf)
-                  {
-                    for (zi = 0; zi < npix; zi++)
-                      zbuf[zi] = -1000000;
-
-                    for (ti = 0; ti < nsorted_tris; ti++)
-                      {
-                        const PwTriItem *it = &sorted_tris[ti];
-                        int i00, i10, i01, i11;
-                        float x0, y0, x1, y1, x2, y2, x3, y3;
-
-                        if (it->qmaxx < (double) band.x ||
-                            it->qminx > (double) (band.x + band.width) ||
-                            it->qmaxy < (double) band.y ||
-                            it->qminy > (double) (band.y + band.height))
-                          continue;
-
-                        r = it->r;
-                        c = it->c;
-                        i00 = r * (cols + 1) + c;
-                        i10 = i00 + 1;
-                        i01 = i00 + (cols + 1);
-                        i11 = i01 + 1;
-
-                        x0 = (float) c       * ow / cols + pad_sx;
-                        y0 = (float) r       * oh / rows + pad_sy;
-                        x1 = (float) (c + 1) * ow / cols + pad_sx;
-                        y1 = y0;
-                        x2 = x0;
-                        y2 = (float) (r + 1) * oh / rows + pad_sy;
-                        x3 = x1;
-                        y3 = y2;
-
-                        if (it->which == 0)
-                          warp_tri (&src, tile, &band,
-                                    dxs[i00], dys[i00],
-                                    dxs[i10], dys[i10],
-                                    dxs[i01], dys[i01],
-                                    x0, y0,
-                                    x1, y1,
-                                    x2, y2,
-                                    clamp_src, cx0, cy0, cx1, cy1,
-                                    det_min, it->depth, zbuf, span_fn);
-                        else
-                          warp_tri (&src, tile, &band,
-                                    dxs[i10], dys[i10],
-                                    dxs[i11], dys[i11],
-                                    dxs[i01], dys[i01],
-                                    x1, y1,
-                                    x3, y3,
-                                    x2, y2,
-                                    clamp_src, cx0, cy0, cx1, cy1,
-                                    det_min, it->depth, zbuf, span_fn);
-                      }
-
-                    g_free (zbuf);
-                  }
-              }
-            else
-              {
-                for (r = 0; r < rows; r++)
-                  for (c = 0; c < cols; c++)
-                    {
-                      int i00 = r * (cols + 1) + c;
-                      int i10 = i00 + 1;
-                      int i01 = i00 + (cols + 1);
-                      int i11 = i01 + 1;
-
-                      float qminx = fminf (fminf (dxs[i00], dxs[i10]), fminf (dxs[i01], dxs[i11]));
-                      float qmaxx = fmaxf (fmaxf (dxs[i00], dxs[i10]), fmaxf (dxs[i01], dxs[i11]));
-                      float qminy = fminf (fminf (dys[i00], dys[i10]), fminf (dys[i01], dys[i11]));
-                      float qmaxy = fmaxf (fmaxf (dys[i00], dys[i10]), fmaxf (dys[i01], dys[i11]));
-
-                      if (qmaxx < (float) band.x || qminx > (float) (band.x + band.width) ||
-                          qmaxy < (float) band.y || qminy > (float) (band.y + band.height))
-                        continue;
-
-                      float x0 = (float) c       * ow / cols + pad_sx;
-                      float y0 = (float) r       * oh / rows + pad_sy;
-                      float x1 = (float) (c + 1) * ow / cols + pad_sx;
-                      float y1 = y0;
-                      float x2 = x0;
-                      float y2 = (float) (r + 1) * oh / rows + pad_sy;
-                      float x3 = x1;
-                      float y3 = y2;
-
-                      warp_tri (&src, tile, &band,
-                                dxs[i00], dys[i00],
-                                dxs[i10], dys[i10],
-                                dxs[i01], dys[i01],
-                                x0, y0,
-                                x1, y1,
-                                x2, y2,
-                                clamp_src, cx0, cy0, cx1, cy1,
-                                det_min, 0, NULL, span_fn);
-
-                      warp_tri (&src, tile, &band,
-                                dxs[i10], dys[i10],
-                                dxs[i11], dys[i11],
-                                dxs[i01], dys[i01],
-                                x1, y1,
-                                x3, y3,
-                                x2, y2,
-                                clamp_src, cx0, cy0, cx1, cy1,
-                                det_min, 0, NULL, span_fn);
-                    }
-              }
-          }
-
-        gegl_buffer_set (output, &band, 0, babl_format ("RGBA float"), tile,
-                         GEGL_AUTO_ROWSTRIDE);
-
-        g_free (tile);
-        g_free (band_src);
-      }
+      pw_parallel_for (nbands, nthreads, pw_apply_band, &job);
+    }
   }
 
   g_free (sorted_tris);

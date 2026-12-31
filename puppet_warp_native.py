@@ -301,17 +301,6 @@ def _build_so():
         if pc.returncode != 0:
             return False
 
-        omp_ok = False
-        try:
-            pr = subprocess.run(
-                [cc, "-fopenmp", "-x", "c", "-c", os.devnull, "-o", os.devnull],
-                capture_output=True,
-                timeout=30,
-            )
-            omp_ok = (pr.returncode == 0)
-        except Exception:
-            omp_ok = False
-
         flags = [
             cc,
             "-O3",
@@ -323,11 +312,9 @@ def _build_so():
 
         if not _IS_WIN:
             flags.append("-fPIC")
+            flags.append("-pthread")
             # the filter-dialog watcher hook must stay mapped (never dlclosed)
             flags.append("-Wl,-z,nodelete")
-
-        if omp_ok:
-            flags.append("-fopenmp")
 
         flags += [
             MW_C,

@@ -24,7 +24,7 @@ Equipped with an ultra-fast **C 1:1 Viewport Compositor**, hardware-accelerated 
 ### Canvas & Preview
 - **Resizable editor**: `Maximize` / `Restore` button (and the window's own maximize button); the view auto-fits whenever the window is maximized or restored
 - **GIMP-style navigation**: wheel scrolls vertically, Shift+wheel scrolls horizontally, Ctrl+wheel zooms
-- **1:1 C Viewport Compositor**: Renders background, active warp, and foreground directly at screen viewport resolution using OpenMP + AVX2 with watertight edge rasterization (no semi-transparent diagonal seam artifacts)
+- **1:1 C Viewport Compositor**: Renders background, active warp, and foreground directly at screen viewport resolution using multiple threads + AVX2 with watertight edge rasterization (no semi-transparent diagonal seam artifacts)
 - **Mipmap Pyramid**: Automatically generates 1/2, 1/4, 1/8 downscaled textures for huge layers, eliminating zoom-out lag and pixel shimmering
 - **Preview Opacity**: Real-time 0–100% opacity slider to align artwork against underlying layers without affecting final export
 - **Layers Below & Layers Above**: Independently toggle and composite context layers:
@@ -119,9 +119,11 @@ To use the [Filter-dialog watcher](#filter-dialog-watcher) build the module your
 
 Sources: `puppet-warp.c` (GEGL op + viewport compositor + mipmap pyramid) and `arap_grid.c` (banded Cholesky ARAP / Hybrid solver).
 
+No OpenMP is needed: the C code uses the system thread pool on Windows and POSIX threads on Linux, so there is no `libgomp` dependency.
+
 **Linux** (`gcc`, `pkg-config`, `gegl-0.4`, `glib-2.0`):
 ```sh
-gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -fopenmp \
+gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -pthread \
     puppet-warp.c arap_grid.c -o puppet-warp.so -lm \
     $(pkg-config --cflags --libs gegl-0.4 glib-2.0)
 ```
@@ -129,7 +131,7 @@ gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -fopen
 
 **Linux, with the filter-dialog watcher** (needs the GTK 3 development files):
 ```sh
-gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -fopenmp \
+gcc -O3 -ftree-vectorize -fno-math-errno -fno-trapping-math -shared -fPIC -pthread \
     -DPW_HAVE_GTK -Wl,-z,nodelete \
     puppet-warp.c arap_grid.c -o puppet-warp.so -lm \
     $(pkg-config --cflags --libs gegl-0.4 glib-2.0 gtk+-3.0)
@@ -216,4 +218,4 @@ When warped areas overlap, depth decides which region renders in front:
 - `PW_NO_BG=1`: Disables all background layer compositing.
 - `PW_PREVIEW_SCALE=0.5`: Clamps viewport preview scale (0.25–1.0) on ultra-high-resolution canvases.
 - `PW_NO_MASK_EXTEND=1`: Pads the layer bounds but ignores the layer mask on extend.
-- `PW_THREADS=4`: Caps OpenMP worker threads used by the C solver/renderer.
+- `PW_THREADS=4`: Caps the threads used by the C renderer and by the final layer apply (default: one per CPU).
